@@ -104,9 +104,12 @@ uv run python -m nuitka `
 
 ### 빌드 결과물 ZIP 패키징 (`./.build/` 저장)
 ```powershell
-# git 최신 태그의 다음 버전으로 자동 생성 ({appName}-{version}.zip, 예: split-screen-v0.0.3.zip)
+# 기본: git 최신 태그의 다음 버전으로 자동 생성 ({appName}-{version}.zip, 예: split-screen-v0.0.3.zip)
 # ./.build/ 에 동일 버전이 이미 존재하면 다음 버전으로 자동 증가 후 경고 출력
 uv run python scripts/package_build.py
+
+# 현재 버전 그대로 패키징 (git 최신 태그 버전 유지, 예: split-screen-v0.0.2.zip)
+uv run python scripts/package_build.py --current
 
 # 출력 파일명 직접 지정
 uv run python scripts/package_build.py --name split-screen-custom.zip
