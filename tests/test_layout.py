@@ -6,6 +6,8 @@ import ctypes
 import unittest
 
 from split_screen.layout import (
+    CROP_UNIT_DPI_PX,
+    CROP_UNIT_PERCENT,
     GridLayoutConfig,
     LAYOUT_PRESETS,
     PRESET_CUSTOM,
@@ -126,6 +128,7 @@ class TestSplitLayout(unittest.TestCase):
             source_height=600,
             slot_config=SlotConfig(
                 aspect_preset=PRESET_SOURCE,
+                crop_unit=CROP_UNIT_DPI_PX,
                 crop_top=500,
                 crop_bottom=500,
                 crop_left=900,
@@ -136,6 +139,34 @@ class TestSplitLayout(unittest.TestCase):
         self.assertGreaterEqual(cropped.height, 1)
         self.assertLessEqual(cropped.right, 800)
         self.assertLessEqual(cropped.bottom, 600)
+
+    def test_source_crop_dpi_scaled_px(self) -> None:
+        """DPI 보정 px 모드에서 배율(100%/150%/200%)에 따라 물리 크롭 픽셀이 정확히 비례하는지 확인합니다."""
+        cfg = SlotConfig(crop_unit=CROP_UNIT_DPI_PX, crop_top=88)
+
+        rect_100 = compute_source_crop_rect(1920, 1080, cfg, dpi_scale=1.0)
+        rect_150 = compute_source_crop_rect(2880, 1620, cfg, dpi_scale=1.5)
+        rect_200 = compute_source_crop_rect(3840, 2160, cfg, dpi_scale=2.0)
+
+        self.assertEqual(rect_100.top, 88)
+        self.assertEqual(rect_150.top, 132)
+        self.assertEqual(rect_200.top, 176)
+
+    def test_source_crop_percent_is_resolution_independent(self) -> None:
+        """비율(%) 모드에서 해상도가 달라져도 동일한 비율 영역이 잘리는지 확인합니다."""
+        cfg = SlotConfig(
+            crop_unit=CROP_UNIT_PERCENT,
+            crop_top=10.0,
+            crop_bottom=10.0,
+            crop_left=5.0,
+            crop_right=5.0,
+        )
+
+        fhd = compute_source_crop_rect(1920, 1080, cfg)
+        uhd = compute_source_crop_rect(3840, 2160, cfg)
+
+        self.assertEqual(fhd, Rect(96, 108, 1824, 972))
+        self.assertEqual(uhd, Rect(192, 216, 3648, 1944))
 
     def test_dwm_thumbnail_properties_pack_size(self) -> None:
         """dwmapi.h 1바이트 패킹(_pack_ = 1) 기준 구조체 크기(45바이트)를 검증합니다."""

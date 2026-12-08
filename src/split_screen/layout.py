@@ -89,6 +89,11 @@ PRESET_SOURCE = "원본 비율 유지 (Source)"
 PRESET_FILL = "영역 꽉 채우기 (Fill)"
 PRESET_CUSTOM = "사용자 지정 (Custom)"
 
+# 크롭(Crop) 단위 상수
+CROP_UNIT_DPI_PX = "DPI 보정 px"  # 96 DPI 기준 논리 픽셀 -> 대상 창 DPI 배율 자동 적용
+CROP_UNIT_PERCENT = "비율 (%)"  # 원본 창 너비/높이 대비 퍼센트(%)
+CROP_UNITS: tuple[str, ...] = (CROP_UNIT_DPI_PX, CROP_UNIT_PERCENT)
+
 
 # ---------------------------------------------------------------------------
 # 데이터 모델
@@ -119,10 +124,11 @@ class SlotConfig:
     custom_ratio_w: float = 16.0  # 사용자 지정 비율 가로 값
     custom_ratio_h: float = 9.0  # 사용자 지정 비율 세로 값
     client_area_only: bool = True  # True 시 OS 기본 제목 표시줄/외곽 테두리 자동 제외
-    crop_top: int = 0  # 상단 추가 크롭(px) - 브라우저 탭바/주소창 등 제거용
-    crop_bottom: int = 0  # 하단 추가 크롭(px)
-    crop_left: int = 0  # 좌측 추가 크롭(px)
-    crop_right: int = 0  # 우측 추가 크롭(px)
+    crop_unit: str = CROP_UNIT_DPI_PX  # 크롭 단위 ('DPI 보정 px' 또는 '비율 (%)')
+    crop_top: float = 0.0  # 상단 추가 크롭 (단위에 따라 논리 px 또는 %)
+    crop_bottom: float = 0.0  # 하단 추가 크롭
+    crop_left: float = 0.0  # 좌측 추가 크롭
+    crop_right: float = 0.0  # 우측 추가 크롭
 
 
 @dataclass(frozen=True)
@@ -249,19 +255,36 @@ def compute_source_crop_rect(
     source_width: int,
     source_height: int,
     slot_config: SlotConfig,
+    dpi_scale: float = 1.0,
 ) -> Rect:
-    """원본 창 크기에서 상/하/좌/우 크롭(px)을 안전하게 적용한 rcSource 사각형을 반환합니다.
+    """원본 창 크기에서 상/하/좌/우 크롭을 안전하게 적용한 rcSource 사각형을 반환합니다.
 
-    사용자가 과도한 크롭 값을 입력하더라도 최소 1x1 픽셀의 유효한 영역을 유지하여
-    DwmUpdateThumbnailProperties 호출 실패를 방지합니다.
+    크롭 단위에 따라 다음 방식으로 물리 픽셀 크롭량을 계산합니다:
+    - 비율 (%): 원본 창 너비/높이에 비례해 잘라 해상도 변화에 무관하게 일정 비율 유지
+    - DPI 보정 px: 96 DPI 논리 픽셀에 대상 창의 DPI 배율(dpi_scale)을 자동 곱해
+      100%/125%/150%/200% 등 배율이 달라도 UI(Chrome 탭바 등)와 동일한 위치에서 크롭
+
+    과도한 크롭 값이 입력되더라도 최소 1x1 픽셀의 유효 영역을 유지해 DWM 오류를 방지합니다.
     """
     src_w = max(1, int(source_width))
     src_h = max(1, int(source_height))
 
-    crop_l = max(0, int(slot_config.crop_left))
-    crop_t = max(0, int(slot_config.crop_top))
-    crop_r = max(0, int(slot_config.crop_right))
-    crop_b = max(0, int(slot_config.crop_bottom))
+    raw_l = max(0.0, float(slot_config.crop_left))
+    raw_t = max(0.0, float(slot_config.crop_top))
+    raw_r = max(0.0, float(slot_config.crop_right))
+    raw_b = max(0.0, float(slot_config.crop_bottom))
+
+    if slot_config.crop_unit == CROP_UNIT_PERCENT:
+        crop_l = int(round(src_w * (raw_l / 100.0)))
+        crop_r = int(round(src_w * (raw_r / 100.0)))
+        crop_t = int(round(src_h * (raw_t / 100.0)))
+        crop_b = int(round(src_h * (raw_b / 100.0)))
+    else:
+        scale = max(0.25, float(dpi_scale))
+        crop_l = int(round(raw_l * scale))
+        crop_r = int(round(raw_r * scale))
+        crop_t = int(round(raw_t * scale))
+        crop_b = int(round(raw_b * scale))
 
     if crop_l + crop_r >= src_w:
         crop_l = min(crop_l, src_w - 1)

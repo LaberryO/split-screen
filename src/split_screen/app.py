@@ -17,6 +17,9 @@ from typing import Callable
 from .display import DisplayInfo, enumerate_displays
 from .layout import (
     ASPECT_PRESETS,
+    CROP_UNITS,
+    CROP_UNIT_DPI_PX,
+    CROP_UNIT_PERCENT,
     DEFAULT_LAYOUT_LABEL,
     LAYOUT_PRESETS,
     LAYOUT_PRESET_BY_LABEL,
@@ -49,12 +52,14 @@ class SlotControlTab(ttk.Frame):
         self.custom_w_var = tk.StringVar(value="16")
         self.custom_h_var = tk.StringVar(value="9")
 
-        # 제목 표시줄 숨김 및 미세 크롭(px) 관련 변수
+        # 제목 표시줄 숨김 및 크롭 단위/값 관련 변수
         self.client_only_var = tk.BooleanVar(value=True)
+        self.crop_unit_var = tk.StringVar(value=CROP_UNIT_DPI_PX)
         self.crop_top_var = tk.StringVar(value="0")
         self.crop_bottom_var = tk.StringVar(value="0")
         self.crop_left_var = tk.StringVar(value="0")
         self.crop_right_var = tk.StringVar(value="0")
+        self._crop_spinboxes: list[ttk.Spinbox] = []
 
         self._build_ui()
 
@@ -105,11 +110,22 @@ class SlotControlTab(ttk.Frame):
         )
         self.client_check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
-        # 4. 추가 여백 크롭(px) — Spinbox로 화살표 클릭 시 즉시 반영
-        ttk.Label(self, text="추가 크롭(px):").grid(row=3, column=0, sticky="w", pady=(0, 6))
+        # 4. 추가 여백 크롭 — 단위(DPI 보정 px / 비율 %) 선택 + Spinbox 실시간 반영
+        ttk.Label(self, text="추가 크롭:").grid(row=3, column=0, sticky="w", pady=(0, 6))
         crop_frame = ttk.Frame(self)
         crop_frame.grid(row=3, column=1, columnspan=3, sticky="w", pady=(0, 6))
 
+        self.crop_unit_combo = ttk.Combobox(
+            crop_frame,
+            textvariable=self.crop_unit_var,
+            values=list(CROP_UNITS),
+            state="readonly",
+            width=12,
+        )
+        self.crop_unit_combo.pack(side=tk.LEFT, padx=(0, 8))
+        self.crop_unit_combo.bind("<<ComboboxSelected>>", self._on_crop_unit_changed)
+
+        self._crop_spinboxes = []
         for label_text, var in (
             ("상", self.crop_top_var),
             ("하", self.crop_bottom_var),
@@ -129,16 +145,17 @@ class SlotControlTab(ttk.Frame):
             spin.pack(side=tk.LEFT, padx=(0, 8))
             spin.bind("<Return>", self._notify_change)
             spin.bind("<FocusOut>", self._notify_change)
+            self._crop_spinboxes.append(spin)
 
-        # 5. Chrome/Edge 등 커스텀 상단 바용 빠른 상단 크롭 프리셋 버튼
+        # 5. Chrome/Edge 등 커스텀 상단 바용 빠른 상단 크롭 프리셋 버튼 (DPI 자동 보정 기준)
         ttk.Label(self, text="상단 크롭 프리셋:").grid(row=4, column=0, sticky="w")
         preset_frame = ttk.Frame(self)
         preset_frame.grid(row=4, column=1, columnspan=3, sticky="w")
 
         for btn_text, top_px in (
-            ("초기화 (0px)", 0),
-            ("Chrome 탭+주소창 (88px)", 88),
-            ("Chrome + 북마크 (120px)", 120),
+            ("초기화 (0)", 0),
+            ("Chrome 탭+주소창 (88)", 88),
+            ("Chrome + 북마크 (120)", 120),
         ):
             ttk.Button(
                 preset_frame,
@@ -147,6 +164,7 @@ class SlotControlTab(ttk.Frame):
             ).pack(side=tk.LEFT, padx=(0, 6))
 
         self._update_custom_entry_state()
+        self._update_crop_spinbox_range()
 
     def _notify_change(self, _event: object = None) -> None:
         """출력 중일 때 값 변경을 디스플레이에 즉시 반영하기 위한 콜백 호출."""
@@ -157,8 +175,24 @@ class SlotControlTab(ttk.Frame):
         self._update_custom_entry_state()
         self._notify_change()
 
+    def _on_crop_unit_changed(self, _event: object = None) -> None:
+        """크롭 단위(DPI 보정 px <-> 비율 %) 변경 시 Spinbox 범위를 맞추고 즉시 반영합니다."""
+        self._update_crop_spinbox_range()
+        self._notify_change()
+
+    def _update_crop_spinbox_range(self) -> None:
+        """선택된 크롭 단위에 맞게 Spinbox 최대값과 증감 폭을 조정합니다."""
+        if self.crop_unit_var.get() == CROP_UNIT_PERCENT:
+            for spin in self._crop_spinboxes:
+                spin.configure(from_=0.0, to=90.0, increment=0.5)
+        else:
+            for spin in self._crop_spinboxes:
+                spin.configure(from_=0, to=1000, increment=4)
+
     def _apply_top_crop_preset(self, top_px: int) -> None:
-        """자주 사용하는 상단 크롭 픽셀 프리셋을 적용하고 즉시 반영합니다."""
+        """Chrome 상단 크롭 프리셋(96 DPI 기준 논리 px)을 적용하고 즉시 반영합니다."""
+        self.crop_unit_var.set(CROP_UNIT_DPI_PX)
+        self._update_crop_spinbox_range()
         self.crop_top_var.set(str(top_px))
         self._notify_change()
 
@@ -198,16 +232,17 @@ class SlotControlTab(ttk.Frame):
             custom_ratio_w=self._parse_positive_float(self.custom_w_var.get(), 16.0),
             custom_ratio_h=self._parse_positive_float(self.custom_h_var.get(), 9.0),
             client_area_only=bool(self.client_only_var.get()),
-            crop_top=self._parse_non_negative_int(self.crop_top_var.get(), 0),
-            crop_bottom=self._parse_non_negative_int(self.crop_bottom_var.get(), 0),
-            crop_left=self._parse_non_negative_int(self.crop_left_var.get(), 0),
-            crop_right=self._parse_non_negative_int(self.crop_right_var.get(), 0),
+            crop_unit=self.crop_unit_var.get(),
+            crop_top=self._parse_non_negative_float(self.crop_top_var.get(), 0.0),
+            crop_bottom=self._parse_non_negative_float(self.crop_bottom_var.get(), 0.0),
+            crop_left=self._parse_non_negative_float(self.crop_left_var.get(), 0.0),
+            crop_right=self._parse_non_negative_float(self.crop_right_var.get(), 0.0),
         )
 
     @staticmethod
-    def _parse_non_negative_int(raw: str, default: int) -> int:
+    def _parse_non_negative_float(raw: str, default: float) -> float:
         try:
-            return max(0, int(raw.strip()))
+            return max(0.0, float(raw.strip()))
         except ValueError:
             return default
 

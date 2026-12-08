@@ -181,6 +181,26 @@ def is_window_minimized(hwnd: int) -> bool:
     return bool(ctypes.windll.user32.IsIconic(wintypes.HWND(hwnd)))
 
 
+def get_window_dpi_scale(hwnd: int) -> float:
+    """대상 창이 위치한 모니터의 DPI 배율(96 DPI = 1.0 기준)을 반환합니다.
+
+    Windows 10 1607+ GetDpiForWindow API를 사용하며,
+    지원하지 않는 환경이나 유효하지 않은 핸들에서는 안전하게 1.0을 반환합니다.
+    """
+    if not hwnd:
+        return 1.0
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        user32.GetDpiForWindow.restype = wintypes.UINT
+        dpi = int(user32.GetDpiForWindow(wintypes.HWND(hwnd)))
+        if dpi > 0:
+            return dpi / 96.0
+    except (AttributeError, OSError):
+        pass
+    return 1.0
+
+
 def get_top_level_hwnd(hwnd: int) -> int:
     """주어진 창 핸들의 최상위(Top-level) Win32 HWND를 반환합니다.
 

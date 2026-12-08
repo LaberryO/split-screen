@@ -25,6 +25,7 @@ from .layout import (
 )
 from .windows import (
     get_top_level_hwnd,
+    get_window_dpi_scale,
     is_window_minimized,
     is_window_valid,
     position_borderless_window,
@@ -114,27 +115,36 @@ def _get_source_dimensions(
     source_hwnd: int,
     client_area_only: bool,
 ) -> tuple[int, int]:
-    """원본 창의 유효 크기(width, height)를 조회합니다.
+    """DWM 썸네일 좌표계와 일치하는 원본 창의 유효 크기(width, height)를 조회합니다.
 
-    client_area_only가 True인 경우 GetClientRect를 우선 사용하여
-    제목 표시줄을 제외한 실제 클라이언트 영역 크기를 정확히 얻습니다.
+    먼저 DwmQueryThumbnailSourceSize로 DWM 물리 전체 크기를 조회하고,
+    client_area_only=True일 때는 GetClientRect 크기를 검증·클램핑하여
+    DPI-Unaware 앱이나 멀티 DPI 모니터 환경에서도 좌표계 어긋남을 방지합니다.
     """
-    if client_area_only:
-        rect = wintypes.RECT()
-        if ctypes.windll.user32.GetClientRect(
-            wintypes.HWND(source_hwnd), ctypes.byref(rect)
-        ):
-            w = rect.right - rect.left
-            h = rect.bottom - rect.top
-            if w > 0 and h > 0:
-                return int(w), int(h)
-
+    dwm_w = 0
+    dwm_h = 0
     size = SIZE()
     if dwmapi.DwmQueryThumbnailSourceSize(thumb_handle, ctypes.byref(size)) == 0:
         if size.cx > 0 and size.cy > 0:
-            return int(size.cx), int(size.cy)
+            dwm_w = int(size.cx)
+            dwm_h = int(size.cy)
 
-    return 0, 0
+    if not client_area_only:
+        return dwm_w, dwm_h
+
+    rect = wintypes.RECT()
+    if ctypes.windll.user32.GetClientRect(
+        wintypes.HWND(source_hwnd), ctypes.byref(rect)
+    ):
+        client_w = int(rect.right - rect.left)
+        client_h = int(rect.bottom - rect.top)
+        if client_w > 0 and client_h > 0:
+            # DWM 물리 크기보다 비정상적으로 크면 DWM 크기로 안전 클램핑
+            if dwm_w > 0 and dwm_h > 0:
+                return min(client_w, dwm_w), min(client_h, dwm_h)
+            return client_w, client_h
+
+    return dwm_w, dwm_h
 
 
 class SignageViewer:
@@ -408,8 +418,14 @@ class SignageViewer:
         if src_w <= 0 or src_h <= 0:
             return
 
-        # 1. 크롭(rcSource) 계산 (상/하/좌/우 px 제외)
-        cropped_src = compute_source_crop_rect(src_w, src_h, slot_config)
+        # 1. 원본 창의 DPI 배율을 조회하여 크롭(rcSource) 계산 (% 또는 DPI 보정 px)
+        dpi_scale = get_window_dpi_scale(source_hwnd)
+        cropped_src = compute_source_crop_rect(
+            src_w,
+            src_h,
+            slot_config,
+            dpi_scale=dpi_scale,
+        )
 
         # 2. 독립 비율(Aspect Ratio)에 맞춘 출력 영역(rcDestination) 계산
         dest_rect = compute_destination_rect(slot_rect, cropped_src, slot_config)
@@ -424,10 +440,10 @@ class SignageViewer:
         )
 
         has_crop = (
-            slot_config.crop_top > 0
-            or slot_config.crop_bottom > 0
-            or slot_config.crop_left > 0
-            or slot_config.crop_right > 0
+            slot_config.crop_top > 0.0
+            or slot_config.crop_bottom > 0.0
+            or slot_config.crop_left > 0.0
+            or slot_config.crop_right > 0.0
         )
         if has_crop:
             flags |= DWM_TNP_RECTSOURCE
