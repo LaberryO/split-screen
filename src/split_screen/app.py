@@ -1,7 +1,7 @@
 """노트북 화면용 Split-Screen 컨트롤러 GUI 모듈.
 
 노트북(주 모니터)에 표시되는 설정 창을 통해:
-- HDMI로 연결된 사이니지 디스플레이 및 EDID 정보 확인/선택
+- HDMI로 연결된 디스플레이 및 EDID 정보 확인/선택
 - 분할 레이아웃 드롭다운 선택 (1분할 / 2분할 좌우·상하 / 3분할 / 4분할 2x2 / 6분할 2x3)
 - 각 분할 탭별 독립 대상 창, 독립 비율(Aspect Ratio), 제목 표시줄 숨김 및 Chrome 크롭 조절
 - 출력 중 절전/화면 꺼짐 방지(종료 시 무조건 원복) 및 실시간 반영 제어
@@ -149,7 +149,7 @@ class SlotControlTab(ttk.Frame):
         self._update_custom_entry_state()
 
     def _notify_change(self, _event: object = None) -> None:
-        """출력 중일 때 값 변경을 사이니지에 즉시 반영하기 위한 콜백 호출."""
+        """출력 중일 때 값 변경을 디스플레이에 즉시 반영하기 위한 콜백 호출."""
         if self._on_change is not None:
             self._on_change()
 
@@ -343,7 +343,7 @@ class SplitScreenControllerApp:
 
         ttk.Checkbutton(
             opt_frame,
-            text="사이니지 창 항상 위 (Topmost)",
+            text="디스플레이 창 항상 위 (Topmost)",
             variable=self.topmost_var,
             command=self._live_update_if_running,
         ).pack(side=tk.LEFT, padx=(0, 16))
@@ -363,7 +363,7 @@ class SplitScreenControllerApp:
 
         self.start_btn = ttk.Button(
             btn_frame,
-            text="사이니지 출력 시작 / 적용",
+            text="디스플레이 출력 시작 / 적용",
             command=self.apply_output,
         )
         self.start_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 6))
@@ -427,7 +427,7 @@ class SplitScreenControllerApp:
         self._live_update_if_running()
 
     def _live_update_if_running(self) -> None:
-        """사이니지 뷰어가 이미 실행 중이면 변경된 설정(크롭/비율/레이아웃 등)을 즉시 반영합니다."""
+        """디스플레이 뷰어가 이미 실행 중이면 변경된 설정(크롭/비율/레이아웃 등)을 즉시 반영합니다."""
         if self._viewer.is_running:
             self.apply_output(silent_if_empty=True)
 
@@ -487,7 +487,7 @@ class SplitScreenControllerApp:
         )
 
     def apply_output(self, silent_if_empty: bool = False) -> None:
-        """현재 UI 설정으로 사이니지 출력을 시작하거나 실시간 갱신합니다."""
+        """현재 UI 설정으로 디스플레이 출력을 시작하거나 실시간 갱신합니다."""
         display = self._get_selected_display()
         if display is None:
             if not silent_if_empty:
@@ -539,7 +539,7 @@ class SplitScreenControllerApp:
         self.stop_btn.configure(state="normal")
 
     def stop_output(self) -> None:
-        """사이니지 출력을 중지하고 절전 방지 상태를 원상복구합니다."""
+        """디스플레이 출력을 중지하고 절전 방지 상태를 원상복구합니다."""
         self._viewer.stop()
 
     def _on_viewer_closed(self) -> None:
@@ -550,7 +550,7 @@ class SplitScreenControllerApp:
         self.status_var.set(message)
 
     def _on_app_close(self) -> None:
-        """컨트롤러 종료 시 사이니지 뷰어, DWM 리소스, 절전 설정을 확실히 정리합니다."""
+        """컨트롤러 종료 시 디스플레이 뷰어, DWM 리소스, 절전 설정을 확실히 정리합니다."""
         try:
             self._viewer.stop()
         finally:
