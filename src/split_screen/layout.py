@@ -1,7 +1,7 @@
-"""세로 중앙 2분할 및 좌/우 독립 비율(Aspect Ratio)·크롭(Crop) 계산 모듈.
+"""다중 분할(1/2/3/4/6분할 격자) 및 슬롯별 독립 비율(Aspect Ratio)·크롭(Crop) 계산 모듈.
 
 Windows 디스플레이 해상도를 변경하지 않은 상태에서, 사이니지 전체 캔버스를
-Left / Right 두 영역으로 나누고 각 영역이 완전히 독립적인 비율과 크롭 설정을
+선택된 레이아웃(행 x 열)으로 분할하고 각 슬롯이 완전히 독립적인 비율과 크롭 설정을
 가지도록 정확한 픽셀 사각형(rcSource, rcDestination)을 산출합니다.
 """
 
@@ -9,7 +9,71 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# 지원 비율 프리셋 목록 (UI 표시 키 -> (가로비, 세로비) 또는 None)
+# ---------------------------------------------------------------------------
+# 레이아웃 드롭다운 프리셋 정의
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class LayoutPreset:
+    """컨트롤러 드롭다운에서 선택할 화면 분할 레이아웃 프리셋."""
+
+    label: str  # 드롭다운 표시 이름
+    rows: int  # 세로(행) 분할 수
+    cols: int  # 가로(열) 분할 수
+    slot_names: tuple[str, ...]  # 각 슬롯의 직관적인 탭 표시 이름
+
+    @property
+    def slot_count(self) -> int:
+        return self.rows * self.cols
+
+
+LAYOUT_PRESETS: tuple[LayoutPreset, ...] = (
+    LayoutPreset(
+        label="1분할 (전체화면)",
+        rows=1,
+        cols=1,
+        slot_names=("1. 전체",),
+    ),
+    LayoutPreset(
+        label="2분할 - 좌/우 (Half)",
+        rows=1,
+        cols=2,
+        slot_names=("1. 좌 (Left)", "2. 우 (Right)"),
+    ),
+    LayoutPreset(
+        label="2분할 - 상/하 (Half)",
+        rows=2,
+        cols=1,
+        slot_names=("1. 상 (Top)", "2. 하 (Bottom)"),
+    ),
+    LayoutPreset(
+        label="3분할 - 좌/중/우",
+        rows=1,
+        cols=3,
+        slot_names=("1. 좌 (1/3)", "2. 중 (2/3)", "3. 우 (3/3)"),
+    ),
+    LayoutPreset(
+        label="4분할 - 격자 (2x2 Grid)",
+        rows=2,
+        cols=2,
+        slot_names=("1. 좌상", "2. 우상", "3. 좌하", "4. 우하"),
+    ),
+    LayoutPreset(
+        label="6분할 - 격자 (2x3 Grid)",
+        rows=2,
+        cols=3,
+        slot_names=("1. 상좌", "2. 상중", "3. 상우", "4. 하좌", "5. 하중", "6. 하우"),
+    ),
+)
+
+DEFAULT_LAYOUT_LABEL = "2분할 - 좌/우 (Half)"
+LAYOUT_PRESET_BY_LABEL: dict[str, LayoutPreset] = {
+    preset.label: preset for preset in LAYOUT_PRESETS
+}
+
+
+# ---------------------------------------------------------------------------
+# 독립 비율(Aspect Ratio) 프리셋 정의
+# ---------------------------------------------------------------------------
 ASPECT_PRESETS: dict[str, tuple[float, float] | None] = {
     "원본 비율 유지 (Source)": None,
     "16:9": (16.0, 9.0),
@@ -26,6 +90,9 @@ PRESET_FILL = "영역 꽉 채우기 (Fill)"
 PRESET_CUSTOM = "사용자 지정 (Custom)"
 
 
+# ---------------------------------------------------------------------------
+# 데이터 모델
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Rect:
     """픽셀 단위 사각형 영역 (left, top 포함 / right, bottom 미포함)."""
@@ -46,7 +113,7 @@ class Rect:
 
 @dataclass(frozen=True)
 class SlotConfig:
-    """Left 또는 Right 개별 패널의 독립 비율 및 제목 표시줄 크롭 설정."""
+    """개별 분할 패널의 독립 비율 및 제목 표시줄 크롭 설정."""
 
     aspect_preset: str = PRESET_SOURCE  # ASPECT_PRESETS 키 중 하나
     custom_ratio_w: float = 16.0  # 사용자 지정 비율 가로 값
@@ -59,13 +126,99 @@ class SlotConfig:
 
 
 @dataclass(frozen=True)
-class SplitLayoutConfig:
-    """사이니지 전체 캔버스의 세로 분할 및 중앙선 설정."""
+class GridLayoutConfig:
+    """사이니지 전체 캔버스의 다중 격자(행 x 열) 분할 및 구분선 설정."""
 
     canvas_width: int  # 사이니지 물리 가로 해상도 (px)
     canvas_height: int  # 사이니지 물리 세로 해상도 (px)
-    split_ratio: float = 0.5  # 세로 분할 위치 (0.5 = 정중앙 Left 50% / Right 50%)
-    divider_width: int = 2  # 세로 중앙선 두께 (px, 0이면 표시 안 함)
+    rows: int = 1  # 행 수 (1 이상)
+    cols: int = 2  # 열 수 (1 이상)
+    divider_width: int = 2  # 구분선 두께 (px, 0이면 표시 안 함)
+
+
+@dataclass(frozen=True)
+class SplitLayoutConfig:
+    """세로 2분할 전용 설정 (하위 호환용)."""
+
+    canvas_width: int
+    canvas_height: int
+    split_ratio: float = 0.5
+    divider_width: int = 2
+
+
+# ---------------------------------------------------------------------------
+# 분할 좌표 계산 함수
+# ---------------------------------------------------------------------------
+def _partition_axis(
+    total_length: int,
+    count: int,
+    divider_width: int,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """단일 축(가로 또는 세로)을 count개 구간과 (count - 1)개 구분선으로 균등 분할합니다.
+
+    반환값:
+        (segments, dividers)
+        - segments: 각 슬롯의 (start, end) 튜플 리스트
+        - dividers: 각 구분선의 (start, end) 튜플 리스트
+    """
+    n = max(1, int(count))
+    total = max(n, int(total_length))
+
+    # 구분선이 전체 길이를 초과하지 않도록 안전 클램핑
+    max_div = max(0, (total - n) // (n - 1)) if n > 1 else 0
+    div_w = max(0, min(int(divider_width), max_div))
+
+    usable = total - div_w * (n - 1)
+    base_size = usable // n
+    remainder = usable % n
+
+    segments: list[tuple[int, int]] = []
+    dividers: list[tuple[int, int]] = []
+    cursor = 0
+
+    for idx in range(n):
+        # 남는 픽셀은 앞쪽 슬롯에 1px씩 분배하여 마지막 끝점이 total과 정확히 일치하게 함
+        seg_len = base_size + (1 if idx < remainder else 0)
+        segments.append((cursor, cursor + seg_len))
+        cursor += seg_len
+
+        if idx < n - 1:
+            if div_w > 0:
+                dividers.append((cursor, cursor + div_w))
+            cursor += div_w
+
+    return segments, dividers
+
+
+def compute_grid_slots(
+    config: GridLayoutConfig,
+) -> tuple[list[Rect], list[Rect]]:
+    """전체 캔버스를 rows x cols 격자 슬롯과 구분선 사각형 리스트로 분할합니다.
+
+    슬롯 순서는 좌->우, 상->하(행 우선: row-major)입니다.
+    """
+    rows = max(1, int(config.rows))
+    cols = max(1, int(config.cols))
+    width = max(cols, int(config.canvas_width))
+    height = max(rows, int(config.canvas_height))
+
+    col_segments, col_dividers = _partition_axis(width, cols, config.divider_width)
+    row_segments, row_dividers = _partition_axis(height, rows, config.divider_width)
+
+    slots: list[Rect] = []
+    for top, bottom in row_segments:
+        for left, right in col_segments:
+            slots.append(Rect(left=left, top=top, right=right, bottom=bottom))
+
+    dividers: list[Rect] = []
+    # 세로 구분선 (전체 높이 관통)
+    for d_left, d_right in col_dividers:
+        dividers.append(Rect(left=d_left, top=0, right=d_right, bottom=height))
+    # 가로 구분선 (전체 너비 관통)
+    for d_top, d_bottom in row_dividers:
+        dividers.append(Rect(left=0, top=d_top, right=width, bottom=d_bottom))
+
+    return slots, dividers
 
 
 def compute_split_slots(
@@ -75,7 +228,6 @@ def compute_split_slots(
     width = max(2, int(config.canvas_width))
     height = max(1, int(config.canvas_height))
 
-    # 분할 비율을 안전한 범위(10% ~ 90%)로 제한
     ratio = min(0.9, max(0.1, float(config.split_ratio)))
     divider_w = max(0, min(int(config.divider_width), width - 2))
 
@@ -111,12 +263,10 @@ def compute_source_crop_rect(
     crop_r = max(0, int(slot_config.crop_right))
     crop_b = max(0, int(slot_config.crop_bottom))
 
-    # 좌우 크롭 합이 원본 폭 이상이면 안전 범위로 축소
     if crop_l + crop_r >= src_w:
         crop_l = min(crop_l, src_w - 1)
         crop_r = max(0, src_w - 1 - crop_l)
 
-    # 상하 크롭 합이 원본 높이 이상이면 안전 범위로 축소
     if crop_t + crop_b >= src_h:
         crop_t = min(crop_t, src_h - 1)
         crop_b = max(0, src_h - 1 - crop_t)
@@ -147,14 +297,12 @@ def resolve_target_aspect_ratio(
         h = float(slot_config.custom_ratio_h)
         if w > 0 and h > 0:
             return w / h
-        # 잘못된 커스텀 값 입력 시 원본 비율로 안전 폴백
         return max(1, cropped_source_rect.width) / max(1, cropped_source_rect.height)
 
     fixed_pair = ASPECT_PRESETS.get(preset)
     if fixed_pair is not None:
         return fixed_pair[0] / fixed_pair[1]
 
-    # 기본값(PRESET_SOURCE): 크롭된 원본 창의 실제 비율 유지
     return max(1, cropped_source_rect.width) / max(1, cropped_source_rect.height)
 
 
@@ -175,21 +323,17 @@ def compute_destination_rect(
 
     target_ratio = resolve_target_aspect_ratio(slot_config, cropped_source_rect)
     if target_ratio is None:
-        # Fill 모드: 슬롯 전체를 꽉 채움
         return slot_rect
 
     slot_ratio = slot_w / slot_h
 
     if target_ratio >= slot_ratio:
-        # 가로 기준 맞춤 (상하 레터박스)
         dest_w = slot_w
         dest_h = max(1, int(round(slot_w / target_ratio)))
     else:
-        # 세로 기준 맞춤 (좌우 필러박스)
         dest_h = slot_h
         dest_w = max(1, int(round(slot_h * target_ratio)))
 
-    # 반올림 오차로 슬롯을 넘지 않도록 클램핑
     dest_w = min(dest_w, slot_w)
     dest_h = min(dest_h, slot_h)
 

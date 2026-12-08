@@ -1,32 +1,35 @@
-"""사이니지 전체화면 DWM Thumbnail 실시간 미러링 뷰어 모듈.
+"""사이니지 전체화면 DWM Thumbnail 다중 분할 실시간 미러링 뷰어 모듈.
 
 HDMI로 연결된 사이니지 디스플레이 위에 테두리 없는 검정 전체화면 창을 띄우고,
-Windows DWM(Desktop Window Manager) Thumbnail API를 사용해 외부 프로그램 창 2개를
-제목 표시줄 없이(ClientAreaOnly + 선택적 상/하/좌/우 크롭) 좌/우 독립 비율로
-실시간 미러링합니다.
+Windows DWM(Desktop Window Manager) Thumbnail API를 사용해 N개(1/2/3/4/6분할)의
+외부 프로그램 창을 제목 표시줄 없이(ClientAreaOnly + 선택적 상/하/좌/우 크롭)
+각 슬롯별 독립 비율로 실시간 미러링합니다.
 """
 
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 import tkinter as tk
 from typing import Callable
 
 from .display import DisplayInfo
 from .layout import (
+    GridLayoutConfig,
     Rect,
     SlotConfig,
-    SplitLayoutConfig,
     compute_destination_rect,
+    compute_grid_slots,
     compute_source_crop_rect,
-    compute_split_slots,
 )
 from .windows import (
     get_top_level_hwnd,
     is_window_minimized,
     is_window_valid,
     position_borderless_window,
+    prevent_system_sleep,
+    restore_system_sleep,
 )
 
 # ---------------------------------------------------------------------------
@@ -65,6 +68,15 @@ class DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
         ("fVisible", wintypes.BOOL),
         ("fSourceClientAreaOnly", wintypes.BOOL),
     ]
+
+
+@dataclass(frozen=True)
+class SlotBinding:
+    """단일 슬롯에 바인딩할 대상 창 핸들, 표시 이름, 독립 비율/크롭 설정."""
+
+    name: str
+    hwnd: int | None
+    config: SlotConfig
 
 
 def _setup_dwm_functions() -> ctypes.WinDLL:
@@ -126,7 +138,7 @@ def _get_source_dimensions(
 
 
 class SignageViewer:
-    """사이니지 디스플레이에 세로 2분할 DWM 미러링 화면을 출력하는 뷰어 클래스."""
+    """사이니지 디스플레이에 N분할 격자 DWM 미러링 화면을 출력하는 뷰어 클래스."""
 
     REFRESH_INTERVAL_MS = 500  # 원본 창 크기 변화 추적 주기 (ms)
 
@@ -148,15 +160,12 @@ class SignageViewer:
 
         # 현재 적용 중인 출력 설정 상태
         self._display: DisplayInfo | None = None
-        self._layout_config: SplitLayoutConfig | None = None
+        self._layout_config: GridLayoutConfig | None = None
         self._divider_color: str = "#404040"
-        self._left_hwnd: int | None = None
-        self._right_hwnd: int | None = None
-        self._left_config: SlotConfig = SlotConfig()
-        self._right_config: SlotConfig = SlotConfig()
+        self._slot_bindings: list[SlotBinding] = []
 
-        # 등록된 DWM 썸네일 핸들 (slot_key -> (source_hwnd, HTHUMBNAIL))
-        self._thumbnails: dict[str, tuple[int, HTHUMBNAIL]] = {}
+        # 등록된 DWM 썸네일 핸들 (slot_index -> (source_hwnd, HTHUMBNAIL))
+        self._thumbnails: dict[int, tuple[int, HTHUMBNAIL]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -166,28 +175,31 @@ class SignageViewer:
     def start_or_update(
         self,
         display: DisplayInfo,
-        left_hwnd: int | None,
-        right_hwnd: int | None,
-        left_config: SlotConfig,
-        right_config: SlotConfig,
+        rows: int,
+        cols: int,
+        slots: list[SlotBinding],
         divider_width: int = 2,
         divider_color: str = "#404040",
-        split_ratio: float = 0.5,
         topmost: bool = True,
+        prevent_sleep: bool = True,
     ) -> None:
         """사이니지 뷰어를 시작하거나, 이미 실행 중이면 설정을 실시간으로 갱신합니다."""
         self._display = display
-        self._left_hwnd = left_hwnd
-        self._right_hwnd = right_hwnd
-        self._left_config = left_config
-        self._right_config = right_config
+        self._slot_bindings = list(slots)
         self._divider_color = divider_color
-        self._layout_config = SplitLayoutConfig(
+        self._layout_config = GridLayoutConfig(
             canvas_width=display.width,
             canvas_height=display.height,
-            split_ratio=split_ratio,
+            rows=rows,
+            cols=cols,
             divider_width=divider_width,
         )
+
+        # 출력 중 절전/화면 꺼짐 방지 옵션 반영 (해제 시 즉시 원복)
+        if prevent_sleep:
+            prevent_system_sleep()
+        else:
+            restore_system_sleep()
 
         # 뷰어 창이 없으면 새로 생성
         if not self.is_running:
@@ -203,30 +215,34 @@ class SignageViewer:
                 topmost=topmost,
             )
 
-        self._draw_background_and_divider()
+        self._draw_background_and_dividers()
         self._sync_thumbnails()
         self._schedule_refresh()
 
     def stop(self) -> None:
-        """모든 DWM 썸네일 등록을 해제하고 사이니지 뷰어 창을 안전하게 닫습니다."""
-        if self._refresh_job is not None and self._window is not None:
-            try:
-                self._window.after_cancel(self._refresh_job)
-            except tk.TclError:
-                pass
-            self._refresh_job = None
+        """모든 DWM 썸네일 해제, 절전 방지 원상복구, 뷰어 창 종료를 보장합니다."""
+        try:
+            if self._refresh_job is not None and self._window is not None:
+                try:
+                    self._window.after_cancel(self._refresh_job)
+                except tk.TclError:
+                    pass
+                self._refresh_job = None
 
-        self._unregister_all_thumbnails()
+            self._unregister_all_thumbnails()
 
-        if self._window is not None:
-            try:
-                if self._window.winfo_exists():
-                    self._window.destroy()
-            except tk.TclError:
-                pass
-            self._window = None
-            self._canvas = None
-            self._dest_hwnd = 0
+            if self._window is not None:
+                try:
+                    if self._window.winfo_exists():
+                        self._window.destroy()
+                except tk.TclError:
+                    pass
+                self._window = None
+                self._canvas = None
+                self._dest_hwnd = 0
+        finally:
+            # 어떤 예외가 발생하더라도 OS 절전/화면 꺼짐 설정을 반드시 원상복구
+            restore_system_sleep()
 
         if self._on_close is not None:
             self._on_close()
@@ -270,26 +286,27 @@ class SignageViewer:
         self._canvas = canvas
         self._dest_hwnd = dest_hwnd
 
-    def _draw_background_and_divider(self) -> None:
-        """검정 배경 위에 세로 중앙선(divider)을 그립니다."""
+    def _draw_background_and_dividers(self) -> None:
+        """검정 배경 위에 가로/세로 분할 구분선들을 그립니다."""
         if self._canvas is None or self._layout_config is None:
             return
 
         self._canvas.delete("all")
-        _, _, divider_rect = compute_split_slots(self._layout_config)
-        if divider_rect is not None and divider_rect.width > 0:
-            self._canvas.create_rectangle(
-                divider_rect.left,
-                divider_rect.top,
-                divider_rect.right,
-                divider_rect.bottom,
-                fill=self._divider_color,
-                outline="",
-            )
+        _, dividers = compute_grid_slots(self._layout_config)
+        for div_rect in dividers:
+            if div_rect.width > 0 and div_rect.height > 0:
+                self._canvas.create_rectangle(
+                    div_rect.left,
+                    div_rect.top,
+                    div_rect.right,
+                    div_rect.bottom,
+                    fill=self._divider_color,
+                    outline="",
+                )
 
-    def _unregister_slot(self, slot_key: str) -> None:
-        """특정 슬롯(left 또는 right)의 기존 DWM 썸네일을 해제합니다."""
-        entry = self._thumbnails.pop(slot_key, None)
+    def _unregister_slot(self, slot_idx: int) -> None:
+        """특정 인덱스의 기존 DWM 썸네일을 해제합니다."""
+        entry = self._thumbnails.pop(slot_idx, None)
         if entry is not None:
             _, thumb_handle = entry
             if thumb_handle and thumb_handle.value:
@@ -297,31 +314,34 @@ class SignageViewer:
 
     def _unregister_all_thumbnails(self) -> None:
         """등록된 모든 DWM 썸네일을 해제합니다."""
-        for key in list(self._thumbnails.keys()):
-            self._unregister_slot(key)
+        for idx in list(self._thumbnails.keys()):
+            self._unregister_slot(idx)
 
     def _sync_thumbnails(self) -> None:
-        """Left/Right 슬롯의 DWM 썸네일을 등록·갱신합니다."""
+        """현재 레이아웃의 모든 슬롯에 대해 DWM 썸네일을 등록·갱신합니다."""
         if not self.is_running or self._layout_config is None or not self._dest_hwnd:
             return
 
-        left_slot, right_slot, _ = compute_split_slots(self._layout_config)
-        warnings: list[str] = []
+        slot_rects, _ = compute_grid_slots(self._layout_config)
+        slot_count = len(slot_rects)
 
-        self._update_single_slot(
-            slot_key="left",
-            source_hwnd=self._left_hwnd,
-            slot_rect=left_slot,
-            slot_config=self._left_config,
-            warnings=warnings,
-        )
-        self._update_single_slot(
-            slot_key="right",
-            source_hwnd=self._right_hwnd,
-            slot_rect=right_slot,
-            slot_config=self._right_config,
-            warnings=warnings,
-        )
+        # 레이아웃 축소로 사라진 슬롯 인덱스의 썸네일 정리
+        for stale_idx in [idx for idx in self._thumbnails if idx >= slot_count]:
+            self._unregister_slot(stale_idx)
+
+        warnings: list[str] = []
+        for idx, slot_rect in enumerate(slot_rects):
+            binding = (
+                self._slot_bindings[idx]
+                if idx < len(self._slot_bindings)
+                else SlotBinding(name=f"화면 {idx + 1}", hwnd=None, config=SlotConfig())
+            )
+            self._update_single_slot(
+                slot_idx=idx,
+                binding=binding,
+                slot_rect=slot_rect,
+                warnings=warnings,
+            )
 
         if self._on_status is not None:
             if warnings:
@@ -333,33 +353,37 @@ class SignageViewer:
                     if disp
                     else ""
                 )
-                self._on_status(f"출력 중: {disp_text}  (종료: 중지 버튼 또는 사이니지 ESC)")
+                grid_text = f"{self._layout_config.rows}x{self._layout_config.cols}"
+                self._on_status(
+                    f"출력 중 [{grid_text}]: {disp_text}  (종료: 중지 버튼 또는 사이니지 ESC)"
+                )
 
     def _update_single_slot(
         self,
-        slot_key: str,
-        source_hwnd: int | None,
+        slot_idx: int,
+        binding: SlotBinding,
         slot_rect: Rect,
-        slot_config: SlotConfig,
         warnings: list[str],
     ) -> None:
-        """단일 슬롯(Left 또는 Right)의 썸네일 등록 및 위치/비율/크롭을 갱신합니다."""
-        slot_name = "Left" if slot_key == "left" else "Right"
+        """단일 슬롯의 썸네일 등록 및 위치/독립 비율/크롭을 갱신합니다."""
+        source_hwnd = binding.hwnd
+        slot_config = binding.config
+        slot_name = binding.name
 
         # 대상 창이 지정되지 않았거나 닫힌 경우 정리
         if not source_hwnd or source_hwnd == self._dest_hwnd or not is_window_valid(source_hwnd):
-            self._unregister_slot(slot_key)
+            self._unregister_slot(slot_idx)
             if source_hwnd and not is_window_valid(source_hwnd):
-                warnings.append(f"{slot_name} 대상 창이 닫혔습니다")
+                warnings.append(f"[{slot_name}] 대상 창이 닫혔습니다")
             return
 
         if is_window_minimized(source_hwnd):
-            warnings.append(f"{slot_name} 창이 최소화 상태입니다(복원 필요)")
+            warnings.append(f"[{slot_name}] 창 최소화됨(화면 갱신 중지)")
 
         # 기존 등록된 썸네일의 대상 창이 바뀌었으면 재등록
-        existing = self._thumbnails.get(slot_key)
+        existing = self._thumbnails.get(slot_idx)
         if existing is None or existing[0] != source_hwnd:
-            self._unregister_slot(slot_key)
+            self._unregister_slot(slot_idx)
             thumb_handle = HTHUMBNAIL()
             hr = self._dwmapi.DwmRegisterThumbnail(
                 wintypes.HWND(self._dest_hwnd),
@@ -367,9 +391,11 @@ class SignageViewer:
                 ctypes.byref(thumb_handle),
             )
             if hr != 0 or not thumb_handle.value:
-                warnings.append(f"{slot_name} DWM 등록 실패 (HRESULT=0x{hr & 0xFFFFFFFF:08X})")
+                warnings.append(
+                    f"[{slot_name}] DWM 등록 실패 (HRESULT=0x{hr & 0xFFFFFFFF:08X})"
+                )
                 return
-            self._thumbnails[slot_key] = (source_hwnd, thumb_handle)
+            self._thumbnails[slot_idx] = (source_hwnd, thumb_handle)
         else:
             thumb_handle = existing[1]
 
@@ -427,7 +453,9 @@ class SignageViewer:
             thumb_handle, ctypes.byref(props)
         )
         if hr != 0:
-            warnings.append(f"{slot_name} DWM 갱신 실패 (HRESULT=0x{hr & 0xFFFFFFFF:08X})")
+            warnings.append(
+                f"[{slot_name}] DWM 갱신 실패 (HRESULT=0x{hr & 0xFFFFFFFF:08X})"
+            )
 
     def _schedule_refresh(self) -> None:
         """원본 창 크기 변경이나 종료를 감지하기 위해 주기적 갱신 타이머를 예약합니다."""

@@ -2,29 +2,44 @@
 
 노트북(주 모니터)에 표시되는 설정 창을 통해:
 - HDMI로 연결된 사이니지 디스플레이 및 EDID 정보 확인/선택
-- Left / Right 외부 프로그램 창 선택
-- 각 영역의 독립적인 비율(Aspect Ratio) 및 제목 표시줄 숨김/크롭 설정
-- 세로 중앙선 설정 및 사이니지 출력 시작/실시간 반영/중지
-를 직관적으로 제어할 수 있습니다.
+- 분할 레이아웃 드롭다운 선택 (1분할 / 2분할 좌우·상하 / 3분할 / 4분할 2x2 / 6분할 2x3)
+- 각 분할 탭별 독립 대상 창, 독립 비율(Aspect Ratio), 제목 표시줄 숨김 및 Chrome 크롭 조절
+- 출력 중 절전/화면 꺼짐 방지(종료 시 무조건 원복) 및 실시간 반영 제어
+를 직관적으로 수행할 수 있습니다.
 """
 
 from __future__ import annotations
 
 import tkinter as tk
 from tkinter import messagebox, ttk
+from typing import Callable
 
 from .display import DisplayInfo, enumerate_displays
-from .layout import ASPECT_PRESETS, PRESET_CUSTOM, PRESET_SOURCE, SlotConfig
-from .viewer import SignageViewer
-from .windows import WindowInfo, enumerate_windows
+from .layout import (
+    ASPECT_PRESETS,
+    DEFAULT_LAYOUT_LABEL,
+    LAYOUT_PRESETS,
+    LAYOUT_PRESET_BY_LABEL,
+    LayoutPreset,
+    PRESET_CUSTOM,
+    PRESET_SOURCE,
+    SlotConfig,
+)
+from .viewer import SignageViewer, SlotBinding
+from .windows import WindowInfo, enumerate_windows, restore_system_sleep
 
 
-class SlotControlFrame(ttk.LabelFrame):
-    """Left 또는 Right 개별 패널의 창 선택·독립 비율·크롭 설정을 담당하는 UI 그룹."""
+class SlotControlTab(ttk.Frame):
+    """개별 분할 패널(화면 1..N)의 창 선택·독립 비율·크롭 설정을 담당하는 탭 위젯."""
 
-    def __init__(self, parent: tk.Misc, title: str) -> None:
-        super().__init__(parent, text=title, padding=10)
+    def __init__(
+        self,
+        parent: tk.Misc,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent, padding=10)
         self._windows: list[WindowInfo] = []
+        self._on_change = on_change
 
         # 대상 창 선택 변수
         self.window_var = tk.StringVar()
@@ -48,17 +63,18 @@ class SlotControlFrame(ttk.LabelFrame):
         self.columnconfigure(1, weight=1)
 
         # 1. 외부 프로그램 창 선택
-        ttk.Label(self, text="대상 창:").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(self, text="대상 창:").grid(row=0, column=0, sticky="w", pady=(0, 8))
         self.window_combo = ttk.Combobox(
             self,
             textvariable=self.window_var,
             state="readonly",
-            width=42,
+            width=48,
         )
-        self.window_combo.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 6))
+        self.window_combo.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 8))
+        self.window_combo.bind("<<ComboboxSelected>>", self._notify_change)
 
         # 2. 독립 화면 비율(Aspect Ratio) 선택
-        ttk.Label(self, text="독립 비율:").grid(row=1, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(self, text="독립 비율:").grid(row=1, column=0, sticky="w", pady=(0, 8))
         self.aspect_combo = ttk.Combobox(
             self,
             textvariable=self.aspect_var,
@@ -66,30 +82,33 @@ class SlotControlFrame(ttk.LabelFrame):
             state="readonly",
             width=24,
         )
-        self.aspect_combo.grid(row=1, column=1, sticky="w", pady=(0, 6))
+        self.aspect_combo.grid(row=1, column=1, sticky="w", pady=(0, 8))
         self.aspect_combo.bind("<<ComboboxSelected>>", self._on_aspect_changed)
 
         # 사용자 지정 비율 입력 (Custom 선택 시 활성화)
         custom_frame = ttk.Frame(self)
-        custom_frame.grid(row=1, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 6))
+        custom_frame.grid(row=1, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 8))
         self.custom_w_entry = ttk.Entry(custom_frame, textvariable=self.custom_w_var, width=5)
         self.custom_w_entry.pack(side=tk.LEFT)
         ttk.Label(custom_frame, text=" : ").pack(side=tk.LEFT)
         self.custom_h_entry = ttk.Entry(custom_frame, textvariable=self.custom_h_var, width=5)
         self.custom_h_entry.pack(side=tk.LEFT)
+        self.custom_w_entry.bind("<Return>", self._notify_change)
+        self.custom_h_entry.bind("<Return>", self._notify_change)
 
         # 3. 제목 표시줄 숨김 옵션 (Win32 Client Area Only)
         self.client_check = ttk.Checkbutton(
             self,
             text="제목 표시줄/테두리 자동 숨김 (Client Area Only)",
             variable=self.client_only_var,
+            command=self._notify_change,
         )
-        self.client_check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        self.client_check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
-        # 4. 추가 여백 크롭(px) — Chrome/Edge 탭바 등 커스텀 상단 바 제거용
-        ttk.Label(self, text="추가 크롭(px):").grid(row=3, column=0, sticky="w")
+        # 4. 추가 여백 크롭(px) — Spinbox로 화살표 클릭 시 즉시 반영
+        ttk.Label(self, text="추가 크롭(px):").grid(row=3, column=0, sticky="w", pady=(0, 6))
         crop_frame = ttk.Frame(self)
-        crop_frame.grid(row=3, column=1, columnspan=3, sticky="w")
+        crop_frame.grid(row=3, column=1, columnspan=3, sticky="w", pady=(0, 6))
 
         for label_text, var in (
             ("상", self.crop_top_var),
@@ -98,12 +117,50 @@ class SlotControlFrame(ttk.LabelFrame):
             ("우", self.crop_right_var),
         ):
             ttk.Label(crop_frame, text=f"{label_text}:").pack(side=tk.LEFT, padx=(0, 2))
-            ttk.Entry(crop_frame, textvariable=var, width=5).pack(side=tk.LEFT, padx=(0, 8))
+            spin = ttk.Spinbox(
+                crop_frame,
+                from_=0,
+                to=1000,
+                increment=4,
+                textvariable=var,
+                width=5,
+                command=self._notify_change,
+            )
+            spin.pack(side=tk.LEFT, padx=(0, 8))
+            spin.bind("<Return>", self._notify_change)
+            spin.bind("<FocusOut>", self._notify_change)
+
+        # 5. Chrome/Edge 등 커스텀 상단 바용 빠른 상단 크롭 프리셋 버튼
+        ttk.Label(self, text="상단 크롭 프리셋:").grid(row=4, column=0, sticky="w")
+        preset_frame = ttk.Frame(self)
+        preset_frame.grid(row=4, column=1, columnspan=3, sticky="w")
+
+        for btn_text, top_px in (
+            ("초기화 (0px)", 0),
+            ("Chrome 탭+주소창 (88px)", 88),
+            ("Chrome + 북마크 (120px)", 120),
+        ):
+            ttk.Button(
+                preset_frame,
+                text=btn_text,
+                command=lambda px=top_px: self._apply_top_crop_preset(px),
+            ).pack(side=tk.LEFT, padx=(0, 6))
 
         self._update_custom_entry_state()
+
+    def _notify_change(self, _event: object = None) -> None:
+        """출력 중일 때 값 변경을 사이니지에 즉시 반영하기 위한 콜백 호출."""
+        if self._on_change is not None:
+            self._on_change()
 
     def _on_aspect_changed(self, _event: object = None) -> None:
         self._update_custom_entry_state()
+        self._notify_change()
+
+    def _apply_top_crop_preset(self, top_px: int) -> None:
+        """자주 사용하는 상단 크롭 픽셀 프리셋을 적용하고 즉시 반영합니다."""
+        self.crop_top_var.set(str(top_px))
+        self._notify_change()
 
     def _update_custom_entry_state(self) -> None:
         """'사용자 지정 (Custom)' 비율 선택 시에만 W:H 입력칸을 활성화합니다."""
@@ -119,7 +176,6 @@ class SlotControlFrame(ttk.LabelFrame):
         labels = ["(선택 안 함)"] + [w.label for w in windows]
         self.window_combo["values"] = labels
 
-        # 기존에 선택했던 창이 여전히 존재하면 선택 유지
         if prev_hwnd is not None:
             for idx, win in enumerate(windows):
                 if win.hwnd == prev_hwnd:
@@ -169,10 +225,13 @@ class SplitScreenControllerApp:
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Split-Screen Controller (HDMI Signage 2분할)")
+        self.root.title("Split-Screen Controller (HDMI Signage)")
         self.root.resizable(False, False)
 
         self._displays: list[DisplayInfo] = []
+        self._windows: list[WindowInfo] = []
+        self._slot_tabs: list[SlotControlTab] = []
+
         self._viewer = SignageViewer(
             parent=self.root,
             on_close=self._on_viewer_closed,
@@ -182,12 +241,16 @@ class SplitScreenControllerApp:
         # 디스플레이 및 공통 레이아웃 변수
         self.display_var = tk.StringVar()
         self.edid_detail_var = tk.StringVar(value="디스플레이 정보를 불러오는 중...")
+        self.layout_var = tk.StringVar(value=DEFAULT_LAYOUT_LABEL)
         self.divider_width_var = tk.StringVar(value="2")
         self.divider_color_var = tk.StringVar(value="#404040")
         self.topmost_var = tk.BooleanVar(value=True)
+        # 기본값은 False로 두어 필요한 경우에만 사용자가 체크해 SetThreadExecutionState를 적용
+        self.prevent_sleep_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="대기 중 (노트북에서 설정 후 출력을 시작하세요)")
 
         self._build_ui()
+        self._rebuild_slot_tabs(self._get_selected_layout())
         self.refresh_all()
         self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
 
@@ -208,7 +271,7 @@ class SplitScreenControllerApp:
             disp_frame,
             textvariable=self.display_var,
             state="readonly",
-            width=52,
+            width=54,
         )
         self.display_combo.grid(row=0, column=1, sticky="ew", padx=(6, 6))
         self.display_combo.bind("<<ComboboxSelected>>", self._on_display_selected)
@@ -224,41 +287,76 @@ class SplitScreenControllerApp:
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         # --------------------------------------------------------------
-        # 2. Left / Right 독립 패널 설정 영역
+        # 2. 분할 레이아웃 선택 드롭다운 영역
         # --------------------------------------------------------------
-        self.left_panel = SlotControlFrame(container, "2. Left 화면 설정 (세로 중앙선 좌측)")
-        self.left_panel.pack(fill=tk.X, pady=(0, 8))
+        layout_frame = ttk.LabelFrame(container, text="2. 분할 레이아웃 선택", padding=10)
+        layout_frame.pack(fill=tk.X, pady=(0, 8))
 
-        self.right_panel = SlotControlFrame(container, "3. Right 화면 설정 (세로 중앙선 우측)")
-        self.right_panel.pack(fill=tk.X, pady=(0, 8))
-
-        # --------------------------------------------------------------
-        # 3. 세로 중앙선 및 출력 옵션 영역
-        # --------------------------------------------------------------
-        opt_frame = ttk.LabelFrame(container, text="4. 중앙선 및 출력 옵션", padding=10)
-        opt_frame.pack(fill=tk.X, pady=(0, 10))
-
-        ttk.Label(opt_frame, text="중앙선 두께(px):").pack(side=tk.LEFT)
-        ttk.Entry(opt_frame, textvariable=self.divider_width_var, width=5).pack(
-            side=tk.LEFT, padx=(4, 12)
+        ttk.Label(layout_frame, text="분할 방식:").pack(side=tk.LEFT)
+        self.layout_combo = ttk.Combobox(
+            layout_frame,
+            textvariable=self.layout_var,
+            values=[p.label for p in LAYOUT_PRESETS],
+            state="readonly",
+            width=28,
         )
+        self.layout_combo.pack(side=tk.LEFT, padx=(6, 14))
+        self.layout_combo.bind("<<ComboboxSelected>>", self._on_layout_changed)
 
-        ttk.Label(opt_frame, text="중앙선 색상:").pack(side=tk.LEFT)
-        ttk.Combobox(
-            opt_frame,
+        ttk.Label(layout_frame, text="구분선(px):").pack(side=tk.LEFT)
+        div_spin = ttk.Spinbox(
+            layout_frame,
+            from_=0,
+            to=40,
+            increment=1,
+            textvariable=self.divider_width_var,
+            width=4,
+            command=self._live_update_if_running,
+        )
+        div_spin.pack(side=tk.LEFT, padx=(4, 12))
+        div_spin.bind("<Return>", lambda _e: self._live_update_if_running())
+
+        ttk.Label(layout_frame, text="색상:").pack(side=tk.LEFT)
+        color_combo = ttk.Combobox(
+            layout_frame,
             textvariable=self.divider_color_var,
             values=["#404040", "#FFFFFF", "#000000", "#00A8FF", "#FF4040"],
-            width=10,
-        ).pack(side=tk.LEFT, padx=(4, 12))
+            width=9,
+        )
+        color_combo.pack(side=tk.LEFT, padx=(4, 0))
+        color_combo.bind("<<ComboboxSelected>>", lambda _e: self._live_update_if_running())
+
+        # --------------------------------------------------------------
+        # 3. 동적 분할 패널 탭 (Notebook) 영역
+        # --------------------------------------------------------------
+        slots_frame = ttk.LabelFrame(container, text="3. 분할 화면별 독립 설정", padding=8)
+        slots_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        self.notebook = ttk.Notebook(slots_frame)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+
+        # --------------------------------------------------------------
+        # 4. 공통 출력 옵션 (Topmost, 절전 방지)
+        # --------------------------------------------------------------
+        opt_frame = ttk.Frame(container)
+        opt_frame.pack(fill=tk.X, pady=(0, 10))
 
         ttk.Checkbutton(
             opt_frame,
             text="사이니지 창 항상 위 (Topmost)",
             variable=self.topmost_var,
+            command=self._live_update_if_running,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Checkbutton(
+            opt_frame,
+            text="출력 중 절전/화면 꺼짐 방지 (종료 시 자동 원복)",
+            variable=self.prevent_sleep_var,
+            command=self._live_update_if_running,
         ).pack(side=tk.LEFT)
 
         # --------------------------------------------------------------
-        # 4. 실행 제어 버튼 영역
+        # 5. 실행 제어 버튼 영역
         # --------------------------------------------------------------
         btn_frame = ttk.Frame(container)
         btn_frame.pack(fill=tk.X, pady=(0, 6))
@@ -289,8 +387,50 @@ class SplitScreenControllerApp:
         status_label.pack(fill=tk.X)
 
     # ------------------------------------------------------------------
-    # 이벤트 핸들러 및 제어 메서드
+    # 동적 탭 관리 및 이벤트 핸들러
     # ------------------------------------------------------------------
+    def _get_selected_layout(self) -> LayoutPreset:
+        return LAYOUT_PRESET_BY_LABEL.get(
+            self.layout_var.get(),
+            LAYOUT_PRESET_BY_LABEL[DEFAULT_LAYOUT_LABEL],
+        )
+
+    def _rebuild_slot_tabs(self, preset: LayoutPreset) -> None:
+        """선택된 레이아웃의 슬롯 수에 맞춰 Notebook 탭을 동적으로 조정합니다.
+
+        기존 탭 객체를 최대한 재사용하므로, 2분할 <-> 4분할 전환 시
+        이미 선택한 1·2번 창과 비율/크롭 설정이 그대로 유지됩니다.
+        """
+        target_count = preset.slot_count
+
+        # 부족한 탭 새로 생성
+        while len(self._slot_tabs) < target_count:
+            tab = SlotControlTab(self.notebook, on_change=self._live_update_if_running)
+            tab.set_windows(self._windows)
+            self._slot_tabs.append(tab)
+
+        # Notebook에 현재 표시된 모든 탭을 일단 분리한 뒤, 필요한 개수만 새 이름으로 재부착
+        for tab_id in self.notebook.tabs():
+            self.notebook.forget(tab_id)
+
+        for idx in range(target_count):
+            tab_label = (
+                preset.slot_names[idx]
+                if idx < len(preset.slot_names)
+                else f"{idx + 1}. 화면 {idx + 1}"
+            )
+            self.notebook.add(self._slot_tabs[idx], text=tab_label)
+
+    def _on_layout_changed(self, _event: object = None) -> None:
+        """분할 레이아웃 드롭다운 변경 시 탭을 재구성하고 출력 중이면 즉시 반영합니다."""
+        self._rebuild_slot_tabs(self._get_selected_layout())
+        self._live_update_if_running()
+
+    def _live_update_if_running(self) -> None:
+        """사이니지 뷰어가 이미 실행 중이면 변경된 설정(크롭/비율/레이아웃 등)을 즉시 반영합니다."""
+        if self._viewer.is_running:
+            self.apply_output(silent_if_empty=True)
+
     def refresh_all(self) -> None:
         """연결된 디스플레이(HDMI/EDID)와 실행 중인 외부 창 목록을 최신화합니다."""
         prev_device = self._get_selected_display_device()
@@ -312,9 +452,9 @@ class SplitScreenControllerApp:
             self.display_var.set("")
             self.edid_detail_var.set("감지된 디스플레이가 없습니다.")
 
-        windows = enumerate_windows(exclude_current_process=True)
-        self.left_panel.set_windows(windows)
-        self.right_panel.set_windows(windows)
+        self._windows = enumerate_windows(exclude_current_process=True)
+        for tab in self._slot_tabs:
+            tab.set_windows(self._windows)
 
     def _get_selected_display_device(self) -> str | None:
         idx = self.display_combo.current()
@@ -346,20 +486,37 @@ class SplitScreenControllerApp:
             f"({disp.aspect_ratio_text}) | 물리 크기: {phys_text}"
         )
 
-    def apply_output(self) -> None:
+    def apply_output(self, silent_if_empty: bool = False) -> None:
         """현재 UI 설정으로 사이니지 출력을 시작하거나 실시간 갱신합니다."""
         display = self._get_selected_display()
         if display is None:
-            messagebox.showwarning("디스플레이 없음", "출력할 디스플레이를 선택해 주세요.")
+            if not silent_if_empty:
+                messagebox.showwarning("디스플레이 없음", "출력할 디스플레이를 선택해 주세요.")
             return
 
-        left_hwnd = self.left_panel.get_selected_hwnd()
-        right_hwnd = self.right_panel.get_selected_hwnd()
-        if left_hwnd is None and right_hwnd is None:
-            messagebox.showinfo(
-                "창 미선택",
-                "Left 또는 Right 중 최소 1개 이상의 외부 프로그램 창을 선택해 주세요.",
+        preset = self._get_selected_layout()
+        bindings: list[SlotBinding] = []
+        for idx in range(preset.slot_count):
+            tab = self._slot_tabs[idx]
+            slot_name = (
+                preset.slot_names[idx]
+                if idx < len(preset.slot_names)
+                else f"화면 {idx + 1}"
             )
+            bindings.append(
+                SlotBinding(
+                    name=slot_name,
+                    hwnd=tab.get_selected_hwnd(),
+                    config=tab.get_slot_config(),
+                )
+            )
+
+        if not any(b.hwnd is not None for b in bindings):
+            if not silent_if_empty:
+                messagebox.showinfo(
+                    "창 미선택",
+                    "최소 1개 이상의 분할 탭에서 외부 프로그램 창을 선택해 주세요.",
+                )
             return
 
         try:
@@ -371,36 +528,42 @@ class SplitScreenControllerApp:
 
         self._viewer.start_or_update(
             display=display,
-            left_hwnd=left_hwnd,
-            right_hwnd=right_hwnd,
-            left_config=self.left_panel.get_slot_config(),
-            right_config=self.right_panel.get_slot_config(),
+            rows=preset.rows,
+            cols=preset.cols,
+            slots=bindings,
             divider_width=divider_w,
             divider_color=divider_color,
-            split_ratio=0.5,
             topmost=bool(self.topmost_var.get()),
+            prevent_sleep=bool(self.prevent_sleep_var.get()),
         )
         self.stop_btn.configure(state="normal")
 
     def stop_output(self) -> None:
-        """사이니지 출력을 중지합니다."""
+        """사이니지 출력을 중지하고 절전 방지 상태를 원상복구합니다."""
         self._viewer.stop()
 
     def _on_viewer_closed(self) -> None:
         self.stop_btn.configure(state="disabled")
-        self._set_status("출력이 중지되었습니다.")
+        self._set_status("출력이 중지되었습니다. (절전 설정 원복 완료)")
 
     def _set_status(self, message: str) -> None:
         self.status_var.set(message)
 
     def _on_app_close(self) -> None:
-        """컨트롤러 종료 시 사이니지 뷰어와 DWM 리소스를 깔끔하게 해제합니다."""
-        self._viewer.stop()
-        self.root.destroy()
+        """컨트롤러 종료 시 사이니지 뷰어, DWM 리소스, 절전 설정을 확실히 정리합니다."""
+        try:
+            self._viewer.stop()
+        finally:
+            restore_system_sleep()
+            self.root.destroy()
 
 
 def run_app() -> None:
     """컨트롤러 GUI 메인 루프를 실행합니다."""
     root = tk.Tk()
-    SplitScreenControllerApp(root)
-    root.mainloop()
+    try:
+        SplitScreenControllerApp(root)
+        root.mainloop()
+    finally:
+        # 예외나 비정상 종료 시에도 절전/화면 꺼짐 설정 원상복구 보장
+        restore_system_sleep()

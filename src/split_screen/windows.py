@@ -6,6 +6,7 @@ DWM Thumbnail 미러링 대상이 될 외부 프로그램 창(HWND)을 안전하
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -27,6 +28,14 @@ HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
+
+# SetThreadExecutionState 상수 (사이니지 출력 중 절전 및 화면 꺼짐 방지용)
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+# 현재 프로세스가 절전 방지 상태를 활성화했는지 추적하는 플래그
+_sleep_prevented = False
 
 
 # ---------------------------------------------------------------------------
@@ -223,3 +232,49 @@ def position_borderless_window(
             flags,
         )
     )
+
+
+def prevent_system_sleep() -> bool:
+    """사이니지 출력 중 OS 절전 모드 및 화면 자동 꺼짐을 방지합니다.
+
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)를
+    호출하며, 종료 시 반드시 restore_system_sleep()이 호출되도록 atexit에 등록합니다.
+    """
+    global _sleep_prevented
+    kernel32 = ctypes.windll.kernel32
+    kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+    result = kernel32.SetThreadExecutionState(
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    )
+    if result != 0:
+        _sleep_prevented = True
+        return True
+    return False
+
+
+def restore_system_sleep() -> bool:
+    """OS 절전 모드 및 화면 자동 꺼짐 설정을 원래 상태(ES_CONTINUOUS)로 복구합니다.
+
+    중복 호출되어도 안전(idempotent)하므로 stop(), finally, atexit, 시그널 핸들러 등
+    모든 종료 경로에서 안심하고 호출할 수 있습니다.
+    """
+    global _sleep_prevented
+    if not _sleep_prevented:
+        return True
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+        result = kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        _sleep_prevented = False
+        return result != 0
+    except OSError:
+        _sleep_prevented = False
+        return False
+
+
+# 프로세스가 종료될 때 어떤 경로로 끝나든 절전 방지 상태를 자동 원상복구
+atexit.register(restore_system_sleep)

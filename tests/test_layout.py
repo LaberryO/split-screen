@@ -1,4 +1,4 @@
-"""세로 2분할 및 좌/우 독립 비율·크롭 계산 로직 단위 테스트."""
+"""다중 격자 분할(1/2/3/4/6분할), 독립 비율·크롭 및 절전 복구 단위 테스트."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import ctypes
 import unittest
 
 from split_screen.layout import (
+    GridLayoutConfig,
+    LAYOUT_PRESETS,
     PRESET_CUSTOM,
     PRESET_FILL,
     PRESET_SOURCE,
@@ -13,14 +15,16 @@ from split_screen.layout import (
     SlotConfig,
     SplitLayoutConfig,
     compute_destination_rect,
+    compute_grid_slots,
     compute_source_crop_rect,
     compute_split_slots,
 )
 from split_screen.viewer import DWM_THUMBNAIL_PROPERTIES
+from split_screen.windows import prevent_system_sleep, restore_system_sleep
 
 
 class TestSplitLayout(unittest.TestCase):
-    """세로 중앙 분할 및 독립 비율 계산의 정확성과 경계 조건을 검증합니다."""
+    """다중 격자 분할 및 독립 비율 계산의 정확성과 경계 조건을 검증합니다."""
 
     def test_4k_vertical_middle_split_with_divider(self) -> None:
         """4K(3840x2160) 화면을 2px 중앙선으로 50:50 분할했을 때 좌/우 슬롯 크기를 확인합니다."""
@@ -37,19 +41,45 @@ class TestSplitLayout(unittest.TestCase):
         self.assertEqual(right, Rect(1921, 0, 3840, 2160))
         self.assertEqual(left.width, right.width)
 
-    def test_fhd_split_without_divider(self) -> None:
-        """중앙선 두께가 0일 때 좌/우가 정확히 960px씩 분할되는지 확인합니다."""
-        cfg = SplitLayoutConfig(
-            canvas_width=1920,
-            canvas_height=1080,
-            split_ratio=0.5,
-            divider_width=0,
+    def test_grid_2x2_four_way_split(self) -> None:
+        """4분할(2x2 격자)에서 4개 슬롯과 가로·세로 구분선 2개가 정확히 계산되는지 확인합니다."""
+        cfg = GridLayoutConfig(
+            canvas_width=3840,
+            canvas_height=2160,
+            rows=2,
+            cols=2,
+            divider_width=2,
         )
-        left, right, divider = compute_split_slots(cfg)
+        slots, dividers = compute_grid_slots(cfg)
 
-        self.assertIsNone(divider)
-        self.assertEqual(left, Rect(0, 0, 960, 1080))
-        self.assertEqual(right, Rect(960, 0, 1920, 1080))
+        self.assertEqual(len(slots), 4)
+        self.assertEqual(len(dividers), 2)
+        # 좌상 / 우상 / 좌하 / 우하 좌표 검증
+        self.assertEqual(slots[0], Rect(0, 0, 1919, 1079))
+        self.assertEqual(slots[1], Rect(1921, 0, 3840, 1079))
+        self.assertEqual(slots[2], Rect(0, 1081, 1919, 2160))
+        self.assertEqual(slots[3], Rect(1921, 1081, 3840, 2160))
+        # 세로선 + 가로선 검증
+        self.assertEqual(dividers[0], Rect(1919, 0, 1921, 2160))
+        self.assertEqual(dividers[1], Rect(0, 1079, 3840, 1081))
+
+    def test_grid_1x3_and_2x3_presets(self) -> None:
+        """3분할(1x3) 및 6분할(2x3) 프리셋의 슬롯 개수와 전체 커버리지를 확인합니다."""
+        for preset in LAYOUT_PRESETS:
+            cfg = GridLayoutConfig(
+                canvas_width=1920,
+                canvas_height=1080,
+                rows=preset.rows,
+                cols=preset.cols,
+                divider_width=2,
+            )
+            slots, dividers = compute_grid_slots(cfg)
+            self.assertEqual(len(slots), preset.slot_count)
+            self.assertEqual(len(preset.slot_names), preset.slot_count)
+            self.assertEqual(len(dividers), (preset.cols - 1) + (preset.rows - 1))
+            # 첫 슬롯은 (0, 0)에서 시작, 마지막 슬롯은 (1920, 1080)에서 끝나야 함
+            self.assertEqual((slots[0].left, slots[0].top), (0, 0))
+            self.assertEqual((slots[-1].right, slots[-1].bottom), (1920, 1080))
 
     def test_independent_aspect_ratios_left_and_right(self) -> None:
         """Left(16:9)와 Right(9:16)가 서로 독립적인 비율로 중앙 정렬되는지 확인합니다."""
@@ -57,7 +87,6 @@ class TestSplitLayout(unittest.TestCase):
         right_slot = Rect(1920, 0, 3840, 2160)
         dummy_src = Rect(0, 0, 1280, 720)
 
-        # Left: 16:9 -> 가로 1920 기준, 세로 1080, 상하 레터박스 (540px씩)
         left_dest = compute_destination_rect(
             left_slot,
             dummy_src,
@@ -65,7 +94,6 @@ class TestSplitLayout(unittest.TestCase):
         )
         self.assertEqual(left_dest, Rect(0, 540, 1920, 1620))
 
-        # Right: 9:16 -> 세로 2160 기준, 가로 1215, 좌우 필러박스
         right_dest = compute_destination_rect(
             right_slot,
             dummy_src,
@@ -77,8 +105,8 @@ class TestSplitLayout(unittest.TestCase):
         self.assertLess(right_dest.right, right_slot.right)
 
     def test_fill_and_custom_ratio(self) -> None:
-        """Fill 모드와 사용자 지정(Custom 1:1) 비율 계산을 확인합니다."""
-        slot = Rect(100, 0, 1100, 1000)  # 1000x1000 정사각형 슬롯
+        """Fill 모드와 사용자 지정(Custom 2:1) 비율 계산을 확인합니다."""
+        slot = Rect(100, 0, 1100, 1000)
         src = Rect(0, 0, 1600, 900)
 
         fill_dest = compute_destination_rect(slot, src, SlotConfig(aspect_preset=PRESET_FILL))
@@ -112,6 +140,16 @@ class TestSplitLayout(unittest.TestCase):
     def test_dwm_thumbnail_properties_pack_size(self) -> None:
         """dwmapi.h 1바이트 패킹(_pack_ = 1) 기준 구조체 크기(45바이트)를 검증합니다."""
         self.assertEqual(ctypes.sizeof(DWM_THUMBNAIL_PROPERTIES), 45)
+
+    def test_sleep_prevention_and_restore_roundtrip(self) -> None:
+        """절전 방지 활성화 및 원상복구가 오류 없이 동작하고 중복 복구도 안전한지 확인합니다."""
+        try:
+            self.assertTrue(prevent_system_sleep())
+            self.assertTrue(restore_system_sleep())
+            # 중복 복구 호출도 예외 없이 True를 반환해야 함
+            self.assertTrue(restore_system_sleep())
+        finally:
+            restore_system_sleep()
 
 
 if __name__ == "__main__":
