@@ -1,0 +1,65 @@
+<?xml version='1.0' encoding='utf8'?>
+<nuitka-compilation-report nuitka_version="4.4.1" nuitka_commercial_version="not installed" mode="standalone" completion="exception">
+  <exception exception_type="PermissionError" exception_value="[WinError 5] 액세스가 거부되었습니다: 'C:\\Users\\b_support\\AppData\\Local\\Packages\\sandbox.{dc0674b1-8e85-43a2-b8a0-75af8389e6f1}\\AC\\Nuitka\\Nuitka\\Cache\\updates\\update-check-eca9v8jx.json' -&gt; 'C:\\Users\\b_support\\AppData\\Local\\Packages\\sandbox.{dc0674b1-8e85-43a2-b8a0-75af8389e6f1}\\AC\\Nuitka\\Nuitka\\Cache\\updates\\update_check.json'">
+Traceback (most recent call last):
+  File "C:\Users\b_support\Code\split-screen\.venv\Lib\site-packages\nuitka\MainControl.py", line 1588, in main
+    _main()
+    ~~~~~^^
+  File "C:\Users\b_support\Code\split-screen\.venv\Lib\site-packages\nuitka\MainControl.py", line 1379, in _main
+    checkNuitkaUpdate(getUpdateCheckMode())
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\b_support\Code\split-screen\.venv\Lib\site-packages\nuitka\VersionCheck.py", line 337, in checkNuitkaUpdate
+    status, latest_version, _age = _checkNuitkaUpdateStatus(update_check_mode)
+                                   ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\b_support\Code\split-screen\.venv\Lib\site-packages\nuitka\VersionCheck.py", line 275, in _checkNuitkaUpdateStatus
+    _writeUpdateCheckCache(cache_filename, cache_data)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\b_support\Code\split-screen\.venv\Lib\site-packages\nuitka\VersionCheck.py", line 126, in _writeUpdateCheckCache
+    replaceFileAtomic(temp_filename, cache_filename)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\b_support\Code\split-screen\.venv\Lib\site-packages\nuitka\utils\FileOperations.py", line 2153, in replaceFileAtomic
+    os.replace(source_path, dest_path)
+    ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] 액세스가 거부되었습니다: 'C:\\Users\\b_support\\AppData\\Local\\Packages\\sandbox.{dc0674b1-8e85-43a2-b8a0-75af8389e6f1}\\AC\\Nuitka\\Nuitka\\Cache\\updates\\update-check-eca9v8jx.json' -&gt; 'C:\\Users\\b_support\\AppData\\Local\\Packages\\sandbox.{dc0674b1-8e85-43a2-b8a0-75af8389e6f1}\\AC\\Nuitka\\Nuitka\\Cache\\updates\\update_check.json'
+</exception>
+  <data_composer blob_size="None" />
+  <performance-totals>
+    <optimization-time pass="all" time="0.0000" module_count="0" />
+    <code-generation-time time="0.0000" module_count="0" />
+  </performance-totals>
+  <command_line>
+    <option value="--mode=standalone" />
+    <option value="--enable-plugin=tk-inter" />
+    <option value="--windows-console-mode=disable" />
+    <option value="--output-dir=dist" />
+    <option value="--output-filename=split-screen.exe" />
+    <option value="--assume-yes-for-downloads" />
+    <option value="src/split_screen/__main__.py" />
+  </command_line>
+  <plugins>
+    <plugin name="anti-bloat" user_enabled="no" />
+    <plugin name="data-files" user_enabled="no" />
+    <plugin name="delvewheel" user_enabled="no" />
+    <plugin name="dll-files" user_enabled="no" />
+    <plugin name="gevent" user_enabled="no" />
+    <plugin name="gi" user_enabled="no" />
+    <plugin name="glfw" user_enabled="no" />
+    <plugin name="implicit-imports" user_enabled="no" />
+    <plugin name="kivy" user_enabled="no" />
+    <plugin name="matplotlib" user_enabled="no" />
+    <plugin name="multiprocessing" user_enabled="no" />
+    <plugin name="numba" user_enabled="no" />
+    <plugin name="options-nanny" user_enabled="no" />
+    <plugin name="pbr-compat" user_enabled="no" />
+    <plugin name="pkg-resources" user_enabled="no" />
+    <plugin name="playwright" user_enabled="no" />
+    <plugin name="pywebview" user_enabled="no" />
+    <plugin name="spacy" user_enabled="no" />
+    <plugin name="tk-inter" user_enabled="yes" tk_inter_version="9.0" tcl_library_source_dir="none" tk_library_source_dir="none" />
+    <plugin name="torch-jit" user_enabled="no" />
+    <plugin name="transformers" user_enabled="no" />
+  </plugins>
+  <distributions />
+  <python python_exe="${sys.prefix}\Scripts\python.exe" python_flavor="Unknown" python_version="3.14.10" os_name="Windows" os_release="11" arch_name="x86_64" filesystem_encoding="utf-8" gil="yes" />
+  <output />
+</nuitka-compilation-report>

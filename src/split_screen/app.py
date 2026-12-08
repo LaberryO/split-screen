@@ -1,0 +1,406 @@
+"""노트북 화면용 Split-Screen 컨트롤러 GUI 모듈.
+
+노트북(주 모니터)에 표시되는 설정 창을 통해:
+- HDMI로 연결된 사이니지 디스플레이 및 EDID 정보 확인/선택
+- Left / Right 외부 프로그램 창 선택
+- 각 영역의 독립적인 비율(Aspect Ratio) 및 제목 표시줄 숨김/크롭 설정
+- 세로 중앙선 설정 및 사이니지 출력 시작/실시간 반영/중지
+를 직관적으로 제어할 수 있습니다.
+"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from .display import DisplayInfo, enumerate_displays
+from .layout import ASPECT_PRESETS, PRESET_CUSTOM, PRESET_SOURCE, SlotConfig
+from .viewer import SignageViewer
+from .windows import WindowInfo, enumerate_windows
+
+
+class SlotControlFrame(ttk.LabelFrame):
+    """Left 또는 Right 개별 패널의 창 선택·독립 비율·크롭 설정을 담당하는 UI 그룹."""
+
+    def __init__(self, parent: tk.Misc, title: str) -> None:
+        super().__init__(parent, text=title, padding=10)
+        self._windows: list[WindowInfo] = []
+
+        # 대상 창 선택 변수
+        self.window_var = tk.StringVar()
+
+        # 독립 비율(Ratio) 관련 변수
+        self.aspect_var = tk.StringVar(value=PRESET_SOURCE)
+        self.custom_w_var = tk.StringVar(value="16")
+        self.custom_h_var = tk.StringVar(value="9")
+
+        # 제목 표시줄 숨김 및 미세 크롭(px) 관련 변수
+        self.client_only_var = tk.BooleanVar(value=True)
+        self.crop_top_var = tk.StringVar(value="0")
+        self.crop_bottom_var = tk.StringVar(value="0")
+        self.crop_left_var = tk.StringVar(value="0")
+        self.crop_right_var = tk.StringVar(value="0")
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        """개별 슬롯 컨트롤 위젯을 배치합니다."""
+        self.columnconfigure(1, weight=1)
+
+        # 1. 외부 프로그램 창 선택
+        ttk.Label(self, text="대상 창:").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.window_combo = ttk.Combobox(
+            self,
+            textvariable=self.window_var,
+            state="readonly",
+            width=42,
+        )
+        self.window_combo.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 6))
+
+        # 2. 독립 화면 비율(Aspect Ratio) 선택
+        ttk.Label(self, text="독립 비율:").grid(row=1, column=0, sticky="w", pady=(0, 6))
+        self.aspect_combo = ttk.Combobox(
+            self,
+            textvariable=self.aspect_var,
+            values=list(ASPECT_PRESETS.keys()),
+            state="readonly",
+            width=24,
+        )
+        self.aspect_combo.grid(row=1, column=1, sticky="w", pady=(0, 6))
+        self.aspect_combo.bind("<<ComboboxSelected>>", self._on_aspect_changed)
+
+        # 사용자 지정 비율 입력 (Custom 선택 시 활성화)
+        custom_frame = ttk.Frame(self)
+        custom_frame.grid(row=1, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 6))
+        self.custom_w_entry = ttk.Entry(custom_frame, textvariable=self.custom_w_var, width=5)
+        self.custom_w_entry.pack(side=tk.LEFT)
+        ttk.Label(custom_frame, text=" : ").pack(side=tk.LEFT)
+        self.custom_h_entry = ttk.Entry(custom_frame, textvariable=self.custom_h_var, width=5)
+        self.custom_h_entry.pack(side=tk.LEFT)
+
+        # 3. 제목 표시줄 숨김 옵션 (Win32 Client Area Only)
+        self.client_check = ttk.Checkbutton(
+            self,
+            text="제목 표시줄/테두리 자동 숨김 (Client Area Only)",
+            variable=self.client_only_var,
+        )
+        self.client_check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        # 4. 추가 여백 크롭(px) — Chrome/Edge 탭바 등 커스텀 상단 바 제거용
+        ttk.Label(self, text="추가 크롭(px):").grid(row=3, column=0, sticky="w")
+        crop_frame = ttk.Frame(self)
+        crop_frame.grid(row=3, column=1, columnspan=3, sticky="w")
+
+        for label_text, var in (
+            ("상", self.crop_top_var),
+            ("하", self.crop_bottom_var),
+            ("좌", self.crop_left_var),
+            ("우", self.crop_right_var),
+        ):
+            ttk.Label(crop_frame, text=f"{label_text}:").pack(side=tk.LEFT, padx=(0, 2))
+            ttk.Entry(crop_frame, textvariable=var, width=5).pack(side=tk.LEFT, padx=(0, 8))
+
+        self._update_custom_entry_state()
+
+    def _on_aspect_changed(self, _event: object = None) -> None:
+        self._update_custom_entry_state()
+
+    def _update_custom_entry_state(self) -> None:
+        """'사용자 지정 (Custom)' 비율 선택 시에만 W:H 입력칸을 활성화합니다."""
+        state = "normal" if self.aspect_var.get() == PRESET_CUSTOM else "disabled"
+        self.custom_w_entry.configure(state=state)
+        self.custom_h_entry.configure(state=state)
+
+    def set_windows(self, windows: list[WindowInfo]) -> None:
+        """실행 중인 외부 창 목록을 콤보박스에 반영하고 기존 선택을 가능한 유지합니다."""
+        prev_hwnd = self.get_selected_hwnd()
+        self._windows = windows
+
+        labels = ["(선택 안 함)"] + [w.label for w in windows]
+        self.window_combo["values"] = labels
+
+        # 기존에 선택했던 창이 여전히 존재하면 선택 유지
+        if prev_hwnd is not None:
+            for idx, win in enumerate(windows):
+                if win.hwnd == prev_hwnd:
+                    self.window_combo.current(idx + 1)
+                    return
+
+        self.window_combo.current(0)
+
+    def get_selected_hwnd(self) -> int | None:
+        """현재 선택된 외부 프로그램 창의 HWND를 반환합니다."""
+        idx = self.window_combo.current()
+        if idx <= 0 or idx - 1 >= len(self._windows):
+            return None
+        return self._windows[idx - 1].hwnd
+
+    def get_slot_config(self) -> SlotConfig:
+        """현재 UI 입력값을 검증·파싱하여 SlotConfig 객체로 반환합니다."""
+        return SlotConfig(
+            aspect_preset=self.aspect_var.get(),
+            custom_ratio_w=self._parse_positive_float(self.custom_w_var.get(), 16.0),
+            custom_ratio_h=self._parse_positive_float(self.custom_h_var.get(), 9.0),
+            client_area_only=bool(self.client_only_var.get()),
+            crop_top=self._parse_non_negative_int(self.crop_top_var.get(), 0),
+            crop_bottom=self._parse_non_negative_int(self.crop_bottom_var.get(), 0),
+            crop_left=self._parse_non_negative_int(self.crop_left_var.get(), 0),
+            crop_right=self._parse_non_negative_int(self.crop_right_var.get(), 0),
+        )
+
+    @staticmethod
+    def _parse_non_negative_int(raw: str, default: int) -> int:
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _parse_positive_float(raw: str, default: float) -> float:
+        try:
+            val = float(raw.strip())
+            return val if val > 0 else default
+        except ValueError:
+            return default
+
+
+class SplitScreenControllerApp:
+    """노트북 화면에서 실행되는 메인 컨트롤러 애플리케이션."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Split-Screen Controller (HDMI Signage 2분할)")
+        self.root.resizable(False, False)
+
+        self._displays: list[DisplayInfo] = []
+        self._viewer = SignageViewer(
+            parent=self.root,
+            on_close=self._on_viewer_closed,
+            on_status=self._set_status,
+        )
+
+        # 디스플레이 및 공통 레이아웃 변수
+        self.display_var = tk.StringVar()
+        self.edid_detail_var = tk.StringVar(value="디스플레이 정보를 불러오는 중...")
+        self.divider_width_var = tk.StringVar(value="2")
+        self.divider_color_var = tk.StringVar(value="#404040")
+        self.topmost_var = tk.BooleanVar(value=True)
+        self.status_var = tk.StringVar(value="대기 중 (노트북에서 설정 후 출력을 시작하세요)")
+
+        self._build_ui()
+        self.refresh_all()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
+
+    def _build_ui(self) -> None:
+        """메인 컨트롤러 UI를 구성합니다."""
+        container = ttk.Frame(self.root, padding=12)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        # --------------------------------------------------------------
+        # 1. 출력 디스플레이(HDMI / EDID) 영역
+        # --------------------------------------------------------------
+        disp_frame = ttk.LabelFrame(container, text="1. 출력 디스플레이 (HDMI / EDID)", padding=10)
+        disp_frame.pack(fill=tk.X, pady=(0, 8))
+        disp_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(disp_frame, text="대상 화면:").grid(row=0, column=0, sticky="w")
+        self.display_combo = ttk.Combobox(
+            disp_frame,
+            textvariable=self.display_var,
+            state="readonly",
+            width=52,
+        )
+        self.display_combo.grid(row=0, column=1, sticky="ew", padx=(6, 6))
+        self.display_combo.bind("<<ComboboxSelected>>", self._on_display_selected)
+
+        ttk.Button(disp_frame, text="새로고침", command=self.refresh_all).grid(
+            row=0, column=2, sticky="e"
+        )
+
+        ttk.Label(
+            disp_frame,
+            textvariable=self.edid_detail_var,
+            foreground="#444444",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        # --------------------------------------------------------------
+        # 2. Left / Right 독립 패널 설정 영역
+        # --------------------------------------------------------------
+        self.left_panel = SlotControlFrame(container, "2. Left 화면 설정 (세로 중앙선 좌측)")
+        self.left_panel.pack(fill=tk.X, pady=(0, 8))
+
+        self.right_panel = SlotControlFrame(container, "3. Right 화면 설정 (세로 중앙선 우측)")
+        self.right_panel.pack(fill=tk.X, pady=(0, 8))
+
+        # --------------------------------------------------------------
+        # 3. 세로 중앙선 및 출력 옵션 영역
+        # --------------------------------------------------------------
+        opt_frame = ttk.LabelFrame(container, text="4. 중앙선 및 출력 옵션", padding=10)
+        opt_frame.pack(fill=tk.X, pady=(0, 10))
+
+        ttk.Label(opt_frame, text="중앙선 두께(px):").pack(side=tk.LEFT)
+        ttk.Entry(opt_frame, textvariable=self.divider_width_var, width=5).pack(
+            side=tk.LEFT, padx=(4, 12)
+        )
+
+        ttk.Label(opt_frame, text="중앙선 색상:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            opt_frame,
+            textvariable=self.divider_color_var,
+            values=["#404040", "#FFFFFF", "#000000", "#00A8FF", "#FF4040"],
+            width=10,
+        ).pack(side=tk.LEFT, padx=(4, 12))
+
+        ttk.Checkbutton(
+            opt_frame,
+            text="사이니지 창 항상 위 (Topmost)",
+            variable=self.topmost_var,
+        ).pack(side=tk.LEFT)
+
+        # --------------------------------------------------------------
+        # 4. 실행 제어 버튼 영역
+        # --------------------------------------------------------------
+        btn_frame = ttk.Frame(container)
+        btn_frame.pack(fill=tk.X, pady=(0, 6))
+
+        self.start_btn = ttk.Button(
+            btn_frame,
+            text="사이니지 출력 시작 / 적용",
+            command=self.apply_output,
+        )
+        self.start_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 6))
+
+        self.stop_btn = ttk.Button(
+            btn_frame,
+            text="출력 중지",
+            command=self.stop_output,
+            state="disabled",
+        )
+        self.stop_btn.pack(side=tk.LEFT, expand=True, fill=tk.X)
+
+        # 상태 표시줄
+        status_label = ttk.Label(
+            container,
+            textvariable=self.status_var,
+            relief=tk.SUNKEN,
+            anchor="w",
+            padding=(6, 4),
+        )
+        status_label.pack(fill=tk.X)
+
+    # ------------------------------------------------------------------
+    # 이벤트 핸들러 및 제어 메서드
+    # ------------------------------------------------------------------
+    def refresh_all(self) -> None:
+        """연결된 디스플레이(HDMI/EDID)와 실행 중인 외부 창 목록을 최신화합니다."""
+        prev_device = self._get_selected_display_device()
+        self._displays = enumerate_displays()
+
+        labels = [d.label for d in self._displays]
+        self.display_combo["values"] = labels
+
+        if self._displays:
+            selected_idx = 0
+            if prev_device:
+                for idx, disp in enumerate(self._displays):
+                    if disp.device_name == prev_device:
+                        selected_idx = idx
+                        break
+            self.display_combo.current(selected_idx)
+            self._on_display_selected()
+        else:
+            self.display_var.set("")
+            self.edid_detail_var.set("감지된 디스플레이가 없습니다.")
+
+        windows = enumerate_windows(exclude_current_process=True)
+        self.left_panel.set_windows(windows)
+        self.right_panel.set_windows(windows)
+
+    def _get_selected_display_device(self) -> str | None:
+        idx = self.display_combo.current()
+        if 0 <= idx < len(self._displays):
+            return self._displays[idx].device_name
+        return None
+
+    def _get_selected_display(self) -> DisplayInfo | None:
+        idx = self.display_combo.current()
+        if 0 <= idx < len(self._displays):
+            return self._displays[idx]
+        return None
+
+    def _on_display_selected(self, _event: object = None) -> None:
+        """선택된 디스플레이의 EDID 네이티브 해상도·물리 크기 정보를 표시합니다."""
+        disp = self._get_selected_display()
+        if disp is None:
+            return
+
+        phys_text = (
+            f"{disp.physical_width_cm}x{disp.physical_height_cm}cm"
+            if disp.physical_width_cm and disp.physical_height_cm
+            else "미제공"
+        )
+        self.edid_detail_var.set(
+            f"장치: {disp.device_name} | 연결: {disp.connection_type or '알 수 없음'} | "
+            f"좌표: ({disp.left}, {disp.top}) | 현재: {disp.width}x{disp.height} | "
+            f"EDID 네이티브: {disp.edid_native_width}x{disp.edid_native_height} "
+            f"({disp.aspect_ratio_text}) | 물리 크기: {phys_text}"
+        )
+
+    def apply_output(self) -> None:
+        """현재 UI 설정으로 사이니지 출력을 시작하거나 실시간 갱신합니다."""
+        display = self._get_selected_display()
+        if display is None:
+            messagebox.showwarning("디스플레이 없음", "출력할 디스플레이를 선택해 주세요.")
+            return
+
+        left_hwnd = self.left_panel.get_selected_hwnd()
+        right_hwnd = self.right_panel.get_selected_hwnd()
+        if left_hwnd is None and right_hwnd is None:
+            messagebox.showinfo(
+                "창 미선택",
+                "Left 또는 Right 중 최소 1개 이상의 외부 프로그램 창을 선택해 주세요.",
+            )
+            return
+
+        try:
+            divider_w = max(0, int(self.divider_width_var.get().strip()))
+        except ValueError:
+            divider_w = 2
+
+        divider_color = self.divider_color_var.get().strip() or "#404040"
+
+        self._viewer.start_or_update(
+            display=display,
+            left_hwnd=left_hwnd,
+            right_hwnd=right_hwnd,
+            left_config=self.left_panel.get_slot_config(),
+            right_config=self.right_panel.get_slot_config(),
+            divider_width=divider_w,
+            divider_color=divider_color,
+            split_ratio=0.5,
+            topmost=bool(self.topmost_var.get()),
+        )
+        self.stop_btn.configure(state="normal")
+
+    def stop_output(self) -> None:
+        """사이니지 출력을 중지합니다."""
+        self._viewer.stop()
+
+    def _on_viewer_closed(self) -> None:
+        self.stop_btn.configure(state="disabled")
+        self._set_status("출력이 중지되었습니다.")
+
+    def _set_status(self, message: str) -> None:
+        self.status_var.set(message)
+
+    def _on_app_close(self) -> None:
+        """컨트롤러 종료 시 사이니지 뷰어와 DWM 리소스를 깔끔하게 해제합니다."""
+        self._viewer.stop()
+        self.root.destroy()
+
+
+def run_app() -> None:
+    """컨트롤러 GUI 메인 루프를 실행합니다."""
+    root = tk.Tk()
+    SplitScreenControllerApp(root)
+    root.mainloop()
