@@ -1,6 +1,6 @@
-# Split-Screen 실행 및 사용 가이드
+# split-screen
 
-노트북에서 **HDMI**로 연결된 **사이니지(또는 TV)**에 외부 프로그램 창을 **1 / 2 / 3 / 4 / 6분할**로 출력하는 프로그램입니다.  
+노트북에서 **HDMI**로 연결된 **사이니지(또는 TV)**에 외부 프로그램 창을 **1 / 2 / 3 / 4 / 6분할**로 출력하는 Windows 화면 분할 프로그램입니다.  
 Windows 디스플레이 해상도를 변경하지 않고(EDID 기준 유지), 분할된 각 화면이 **독립적인 비율(Aspect Ratio)**과 **제목 표시줄 숨김/크롭 설정**을 가집니다.
 
 ---
@@ -63,7 +63,7 @@ uv run python -m split_screen
 
 4. **공통 출력 옵션**
    - **사이니지 창 항상 위 (Topmost)**: 사이니지 화면에서 다른 창이나 작업표시줄에 가리지 않도록 유지
-   - **출력 중 절전/화면 꺼짐 방지** *(기본 해제)*: 장시간 사이니지 운영 시 필요한 경우에만 체크합니다. 출력 중지 또는 프로그램 종료 시 OS 절전 설정이 자동으로 원상복구됩니다.
+   - **출력 중 절전/화면 꺼짐 방지** *(기본 해제)*: 장시간 사이니지 운영 시 필요한 경우에만 체크합니다. 출력 중지 또는 프로그램 종료 시 OS 절전 설정(`SetThreadExecutionState`)이 자동으로 원상복구됩니다.
 
 5. **출력 시작 및 종료**
    - **`사이니지 출력 시작 / 적용`** 버튼을 눌러 출력을 시작합니다.
@@ -90,19 +90,23 @@ uv run python -m split_screen
 uv run python -m unittest discover -s tests -v
 ```
 
-### Nuitka 네이티브 실행 파일 빌드 (`dist/split_screen.dist/split-screen.exe`)
+### Nuitka 실행 파일 빌드 (`scripts/run_build.py`)
 ```powershell
-uv run python -m nuitka `
-  --mode=standalone `
-  --python-flag=-m `
-  --enable-plugin=tk-inter `
-  --windows-console-mode=disable `
-  --output-dir=dist `
-  --output-filename=split-screen.exe `
-  src/split_screen
+# 기본 빌드 (standalone -> dist/split_screen.dist/split-screen.exe)
+uv run python scripts/run_build.py
+
+# 단일 exe로 빌드
+uv run python scripts/run_build.py --mode onefile
+
+# 디버깅용 콘솔 창 표시
+uv run python scripts/run_build.py --console
+
+# 빌드 후 ./.build/ ZIP 패키징까지 한 번에 실행
+uv run python scripts/run_build.py --package
+uv run python scripts/run_build.py --package --current
 ```
 
-### 빌드 결과물 ZIP 패키징 (`./.build/` 저장)
+### 빌드 결과물 ZIP 패키징 (`scripts/package_build.py`)
 ```powershell
 # 기본: git 최신 태그의 다음 버전으로 자동 생성 ({appName}-{version}.zip, 예: split-screen-v0.0.3.zip)
 # ./.build/ 에 동일 버전이 이미 존재하면 다음 버전으로 자동 증가 후 경고 출력
