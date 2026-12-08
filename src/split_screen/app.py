@@ -21,15 +21,23 @@ from .layout import (
     CROP_UNIT_DPI_PX,
     CROP_UNIT_PERCENT,
     DEFAULT_LAYOUT_LABEL,
+    GridLayoutConfig,
     LAYOUT_PRESETS,
     LAYOUT_PRESET_BY_LABEL,
     LayoutPreset,
     PRESET_CUSTOM,
     PRESET_SOURCE,
     SlotConfig,
+    compute_grid_slots,
 )
 from .viewer import SignageViewer, SlotBinding
-from .windows import WindowInfo, enumerate_windows, restore_system_sleep
+from .windows import (
+    WindowInfo,
+    enumerate_windows,
+    get_window_dpi_scale,
+    resize_window_to_aspect_ratio,
+    restore_system_sleep,
+)
 
 
 class SlotControlTab(ttk.Frame):
@@ -39,10 +47,12 @@ class SlotControlTab(ttk.Frame):
         self,
         parent: tk.Misc,
         on_change: Callable[[], None] | None = None,
+        on_fit_window: Callable[[SlotControlTab], None] | None = None,
     ) -> None:
         super().__init__(parent, padding=10)
         self._windows: list[WindowInfo] = []
         self._on_change = on_change
+        self._on_fit_window = on_fit_window
 
         # 대상 창 선택 변수
         self.window_var = tk.StringVar()
@@ -67,16 +77,27 @@ class SlotControlTab(ttk.Frame):
         """개별 슬롯 컨트롤 위젯을 배치합니다."""
         self.columnconfigure(1, weight=1)
 
-        # 1. 외부 프로그램 창 선택
+        # 1. 외부 프로그램 창 선택 + 슬롯 비율에 원본 창 맞추기 버튼
         ttk.Label(self, text="대상 창:").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        win_row = ttk.Frame(self)
+        win_row.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 8))
+        win_row.columnconfigure(0, weight=1)
+
         self.window_combo = ttk.Combobox(
-            self,
+            win_row,
             textvariable=self.window_var,
             state="readonly",
-            width=48,
+            width=36,
         )
-        self.window_combo.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 8))
+        self.window_combo.grid(row=0, column=0, sticky="ew")
         self.window_combo.bind("<<ComboboxSelected>>", self._notify_change)
+
+        self.fit_window_btn = ttk.Button(
+            win_row,
+            text="창 비율을 슬롯에 맞추기",
+            command=self._on_fit_window_clicked,
+        )
+        self.fit_window_btn.grid(row=0, column=1, sticky="e", padx=(6, 0))
 
         # 2. 독립 화면 비율(Aspect Ratio) 선택
         ttk.Label(self, text="독립 비율:").grid(row=1, column=0, sticky="w", pady=(0, 8))
@@ -170,6 +191,11 @@ class SlotControlTab(ttk.Frame):
         """출력 중일 때 값 변경을 디스플레이에 즉시 반영하기 위한 콜백 호출."""
         if self._on_change is not None:
             self._on_change()
+
+    def _on_fit_window_clicked(self) -> None:
+        """선택한 원본 창을 현재 분할 슬롯의 가로:세로 비율에 맞게 리사이즈 요청합니다."""
+        if self._on_fit_window is not None:
+            self._on_fit_window(self)
 
     def _on_aspect_changed(self, _event: object = None) -> None:
         self._update_custom_entry_state()
@@ -440,7 +466,11 @@ class SplitScreenControllerApp:
 
         # 부족한 탭 새로 생성
         while len(self._slot_tabs) < target_count:
-            tab = SlotControlTab(self.notebook, on_change=self._live_update_if_running)
+            tab = SlotControlTab(
+                self.notebook,
+                on_change=self._live_update_if_running,
+                on_fit_window=self._fit_source_window_to_slot,
+            )
             tab.set_windows(self._windows)
             self._slot_tabs.append(tab)
 
@@ -465,6 +495,69 @@ class SplitScreenControllerApp:
         """디스플레이 뷰어가 이미 실행 중이면 변경된 설정(크롭/비율/레이아웃 등)을 즉시 반영합니다."""
         if self._viewer.is_running:
             self.apply_output(silent_if_empty=True)
+
+    def _fit_source_window_to_slot(self, tab: SlotControlTab) -> None:
+        """원본 창의 가로:세로 비율을 현재 디스플레이·레이아웃 슬롯 비율에 맞게 리사이즈합니다."""
+        display = self._get_selected_display()
+        if display is None:
+            messagebox.showwarning("디스플레이 없음", "먼저 출력할 디스플레이를 선택해 주세요.")
+            return
+
+        hwnd = tab.get_selected_hwnd()
+        if hwnd is None:
+            messagebox.showinfo("창 미선택", "비율을 맞출 대상 외부 창을 먼저 선택해 주세요.")
+            return
+
+        try:
+            tab_idx = self._slot_tabs.index(tab)
+        except ValueError:
+            return
+
+        preset = self._get_selected_layout()
+        try:
+            divider_w = max(0, int(self.divider_width_var.get().strip()))
+        except ValueError:
+            divider_w = 2
+
+        slots, _ = compute_grid_slots(
+            GridLayoutConfig(
+                canvas_width=display.width,
+                canvas_height=display.height,
+                rows=preset.rows,
+                cols=preset.cols,
+                divider_width=divider_w,
+            )
+        )
+        if tab_idx >= len(slots):
+            return
+
+        slot_rect = slots[tab_idx]
+        if slot_rect.height <= 0:
+            return
+        slot_ratio = slot_rect.width / slot_rect.height
+
+        slot_cfg = tab.get_slot_config()
+        dpi_scale = get_window_dpi_scale(hwnd)
+        # DPI 보정 px 크롭이 설정된 경우 크롭 후 실제 보이는 영역이 슬롯 비율에 맞도록 보정
+        extra_crop_w = 0
+        extra_crop_h = 0
+        if slot_cfg.crop_unit == CROP_UNIT_DPI_PX:
+            extra_crop_w = int(round((slot_cfg.crop_left + slot_cfg.crop_right) * dpi_scale))
+            extra_crop_h = int(round((slot_cfg.crop_top + slot_cfg.crop_bottom) * dpi_scale))
+
+        ok, msg = resize_window_to_aspect_ratio(
+            hwnd=hwnd,
+            target_ratio=slot_ratio,
+            extra_crop_width_px=extra_crop_w,
+            extra_crop_height_px=extra_crop_h,
+            client_area_only=slot_cfg.client_area_only,
+        )
+        self._set_status(msg)
+        if ok:
+            # 리사이즈 직후 출력 중이라면 DWM 썸네일을 즉시 재계산
+            self.root.after(120, self._live_update_if_running)
+        else:
+            messagebox.showwarning("창 비율 맞춤 실패", msg)
 
     def refresh_all(self) -> None:
         """연결된 디스플레이(HDMI/EDID)와 실행 중인 외부 창 목록을 최신화합니다."""

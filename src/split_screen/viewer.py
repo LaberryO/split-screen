@@ -17,8 +17,10 @@ from typing import Callable
 from .display import DisplayInfo
 from .layout import (
     GridLayoutConfig,
+    PRESET_COVER,
     Rect,
     SlotConfig,
+    compute_cover_source_rect,
     compute_destination_rect,
     compute_grid_slots,
     compute_source_crop_rect,
@@ -418,7 +420,7 @@ class SignageViewer:
         if src_w <= 0 or src_h <= 0:
             return
 
-        # 1. 원본 창의 DPI 배율을 조회하여 크롭(rcSource) 계산 (% 또는 DPI 보정 px)
+        # 1. 원본 창의 DPI 배율을 조회하여 사용자 크롭(rcSource) 계산 (% 또는 DPI 보정 px)
         dpi_scale = get_window_dpi_scale(source_hwnd)
         cropped_src = compute_source_crop_rect(
             src_w,
@@ -427,8 +429,16 @@ class SignageViewer:
             dpi_scale=dpi_scale,
         )
 
+        # Cover 모드: 원본 비율을 유지하면서 여백 없이 채우기 위해 넘치는 가장자리만 균등 크롭
+        is_cover_mode = slot_config.aspect_preset == PRESET_COVER
+        effective_src = (
+            compute_cover_source_rect(cropped_src, slot_rect)
+            if is_cover_mode
+            else cropped_src
+        )
+
         # 2. 독립 비율(Aspect Ratio)에 맞춘 출력 영역(rcDestination) 계산
-        dest_rect = compute_destination_rect(slot_rect, cropped_src, slot_config)
+        dest_rect = compute_destination_rect(slot_rect, effective_src, slot_config)
 
         # 3. DWM 속성 구성 및 반영
         props = DWM_THUMBNAIL_PROPERTIES()
@@ -440,7 +450,8 @@ class SignageViewer:
         )
 
         has_crop = (
-            slot_config.crop_top > 0.0
+            is_cover_mode
+            or slot_config.crop_top > 0.0
             or slot_config.crop_bottom > 0.0
             or slot_config.crop_left > 0.0
             or slot_config.crop_right > 0.0
@@ -448,10 +459,10 @@ class SignageViewer:
         if has_crop:
             flags |= DWM_TNP_RECTSOURCE
             props.rcSource = wintypes.RECT(
-                cropped_src.left,
-                cropped_src.top,
-                cropped_src.right,
-                cropped_src.bottom,
+                effective_src.left,
+                effective_src.top,
+                effective_src.right,
+                effective_src.bottom,
             )
 
         props.dwFlags = flags

@@ -26,8 +26,12 @@ GA_ROOT = 2  # 최상위 부모 창(Top-level HWND) 조회용
 
 HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
+
+SW_RESTORE = 9
+MONITOR_DEFAULTTONEAREST = 2
 
 # SetThreadExecutionState 상수 (사이니지 출력 중 절전 및 화면 꺼짐 방지용)
 ES_CONTINUOUS = 0x80000000
@@ -252,6 +256,127 @@ def position_borderless_window(
             flags,
         )
     )
+
+
+class _MONITORINFO(ctypes.Structure):
+    """대상 창이 위치한 모니터의 작업 영역(rcWork)을 조회하기 위한 구조체."""
+
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def resize_window_to_aspect_ratio(
+    hwnd: int,
+    target_ratio: float,
+    extra_crop_width_px: int = 0,
+    extra_crop_height_px: int = 0,
+    client_area_only: bool = True,
+) -> tuple[bool, str]:
+    """원본 외부 창의 가로:세로 비율을 목표 슬롯 비율(target_ratio)에 맞게 리사이즈합니다.
+
+    반응형 웹/대시보드 창을 사이니지 슬롯 비율(예: 8:9)에 맞춰 재구성하면,
+    DWM 미러링 시 찌그러짐·잘림·검정 여백 없이 화면을 100% 꽉 채울 수 있습니다.
+
+    Args:
+        hwnd: 리사이즈할 원본 외부 창 핸들.
+        target_ratio: 목표 가로/세로 비율 (slot_width / slot_height).
+        extra_crop_width_px: 좌+우 추가 크롭 물리 픽셀 합.
+        extra_crop_height_px: 상+하 추가 크롭 물리 픽셀 합 (예: Chrome 탭바 높이).
+        client_area_only: True이면 클라이언트 영역 기준으로 비율 계산.
+
+    반환값:
+        (성공 여부, 결과 안내 메시지)
+    """
+    if not hwnd or not is_window_valid(hwnd):
+        return False, "대상 창이 유효하지 않습니다."
+    if target_ratio <= 0:
+        return False, "목표 비율 값이 올바르지 않습니다."
+
+    user32 = ctypes.windll.user32
+    hwnd_c = wintypes.HWND(hwnd)
+
+    # 최대화 또는 최소화 상태면 리사이즈가 적용되도록 일반 창으로 복원
+    if user32.IsZoomed(hwnd_c) or user32.IsIconic(hwnd_c):
+        user32.ShowWindow(hwnd_c, SW_RESTORE)
+
+    # 대상 창이 속한 모니터의 작업 영역(작업표시줄 제외) 조회
+    hmon = user32.MonitorFromWindow(hwnd_c, MONITOR_DEFAULTTONEAREST)
+    mon_info = _MONITORINFO()
+    mon_info.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(mon_info)):
+        return False, "창이 위치한 모니터 정보를 조회할 수 없습니다."
+
+    work = mon_info.rcWork
+    work_w = max(200, int(work.right - work.left))
+    work_h = max(200, int(work.bottom - work.top))
+
+    # 창 외곽과 클라이언트 영역 차이(타이틀바·테두리 크기) 계산
+    win_rect = wintypes.RECT()
+    client_rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd_c, ctypes.byref(win_rect)):
+        return False, "원본 창 크기를 조회할 수 없습니다."
+
+    frame_w = 0
+    frame_h = 0
+    if client_area_only and user32.GetClientRect(hwnd_c, ctypes.byref(client_rect)):
+        win_w = int(win_rect.right - win_rect.left)
+        win_h = int(win_rect.bottom - win_rect.top)
+        cli_w = int(client_rect.right - client_rect.left)
+        cli_h = int(client_rect.bottom - client_rect.top)
+        if cli_w > 0 and cli_h > 0:
+            frame_w = max(0, win_w - cli_w)
+            frame_h = max(0, win_h - cli_h)
+
+    crop_w = max(0, int(extra_crop_width_px))
+    crop_h = max(0, int(extra_crop_height_px))
+
+    # 모니터 작업 영역의 92% 안에서 실제 표시 영역(visible)이 target_ratio를 만족하는 최대 크기 계산
+    avail_vis_w = max(160, int(work_w * 0.92) - frame_w - crop_w)
+    avail_vis_h = max(160, int(work_h * 0.92) - frame_h - crop_h)
+
+    if avail_vis_w / avail_vis_h >= target_ratio:
+        vis_h = avail_vis_h
+        vis_w = max(160, int(round(vis_h * target_ratio)))
+    else:
+        vis_w = avail_vis_w
+        vis_h = max(160, int(round(vis_w / target_ratio)))
+
+    new_w = min(work_w, vis_w + frame_w + crop_w)
+    new_h = min(work_h, vis_h + frame_h + crop_h)
+
+    # 현재 위치가 작업 영역 밖으로 벗어나지 않도록 좌상단 보정
+    new_x = min(max(int(win_rect.left), int(work.left)), int(work.right) - new_w)
+    new_y = min(max(int(win_rect.top), int(work.top)), int(work.bottom) - new_h)
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+
+    ok = bool(
+        user32.SetWindowPos(
+            hwnd_c,
+            None,
+            new_x,
+            new_y,
+            new_w,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    )
+    if not ok:
+        return False, "창 크기 조정에 실패했습니다. (관리자 권한 앱이거나 크기 고정 창일 수 있습니다)"
+    return True, f"원본 창 크기를 {new_w}x{new_h} (슬롯 비율 {target_ratio:.3f})로 맞췄습니다."
 
 
 def prevent_system_sleep() -> bool:

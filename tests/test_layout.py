@@ -10,12 +10,14 @@ from split_screen.layout import (
     CROP_UNIT_PERCENT,
     GridLayoutConfig,
     LAYOUT_PRESETS,
+    PRESET_COVER,
     PRESET_CUSTOM,
     PRESET_FILL,
     PRESET_SOURCE,
     Rect,
     SlotConfig,
     SplitLayoutConfig,
+    compute_cover_source_rect,
     compute_destination_rect,
     compute_grid_slots,
     compute_source_crop_rect,
@@ -167,6 +169,22 @@ class TestSplitLayout(unittest.TestCase):
 
         self.assertEqual(fhd, Rect(96, 108, 1824, 972))
         self.assertEqual(uhd, Rect(192, 216, 3648, 1944))
+
+    def test_cover_mode_preserves_aspect_without_stretch(self) -> None:
+        """Cover 모드에서 16:9 원본을 세로형 슬롯(8:9)에 넣을 때 좌우만 균등 크롭되고 뭉개지지 않는지 확인합니다."""
+        src = Rect(0, 0, 1920, 1080)  # 16:9
+        half_slot = Rect(0, 0, 960, 1080)  # 8:9
+
+        cover_src = compute_cover_source_rect(src, half_slot)
+        dest = compute_destination_rect(
+            half_slot,
+            cover_src,
+            SlotConfig(aspect_preset=PRESET_COVER),
+        )
+
+        # 세로는 1080 유지, 가로는 960으로 좌우 각 480px씩 균등 크롭 -> 원본 비율과 슬롯 비율 완벽 일치
+        self.assertEqual(cover_src, Rect(480, 0, 1440, 1080))
+        self.assertEqual(dest, half_slot)
 
     def test_dwm_thumbnail_properties_pack_size(self) -> None:
         """dwmapi.h 1바이트 패킹(_pack_ = 1) 기준 구조체 크기(45바이트)를 검증합니다."""

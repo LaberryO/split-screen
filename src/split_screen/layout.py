@@ -74,20 +74,23 @@ LAYOUT_PRESET_BY_LABEL: dict[str, LayoutPreset] = {
 # ---------------------------------------------------------------------------
 # 독립 비율(Aspect Ratio) 프리셋 정의
 # ---------------------------------------------------------------------------
+PRESET_SOURCE = "원본 비율 유지 (Source)"
+PRESET_COVER = "비율 유지 채우기 (Cover)"
+PRESET_STRETCH = "강제 늘리기 (Stretch)"
+PRESET_FILL = PRESET_STRETCH  # 하위 호환 별칭
+PRESET_CUSTOM = "사용자 지정 (Custom)"
+
 ASPECT_PRESETS: dict[str, tuple[float, float] | None] = {
-    "원본 비율 유지 (Source)": None,
+    PRESET_SOURCE: None,
+    PRESET_COVER: None,
     "16:9": (16.0, 9.0),
     "16:10": (16.0, 10.0),
     "4:3": (4.0, 3.0),
     "9:16 (세로)": (9.0, 16.0),
     "1:1": (1.0, 1.0),
-    "영역 꽉 채우기 (Fill)": None,
-    "사용자 지정 (Custom)": None,
+    PRESET_STRETCH: None,
+    PRESET_CUSTOM: None,
 }
-
-PRESET_SOURCE = "원본 비율 유지 (Source)"
-PRESET_FILL = "영역 꽉 채우기 (Fill)"
-PRESET_CUSTOM = "사용자 지정 (Custom)"
 
 # 크롭(Crop) 단위 상수
 CROP_UNIT_DPI_PX = "DPI 보정 px"  # 96 DPI 기준 논리 픽셀 -> 대상 창 DPI 배율 자동 적용
@@ -302,17 +305,62 @@ def compute_source_crop_rect(
     )
 
 
+def compute_cover_source_rect(
+    cropped_source_rect: Rect,
+    slot_rect: Rect,
+) -> Rect:
+    """Cover 모드(CSS object-fit: cover)용 rcSource 영역을 계산합니다.
+
+    원본 비율을 100% 유지하면서 슬롯을 여백 없이 채우기 위해,
+    슬롯 비율과 차이 나는 좌우(또는 상하) 가장자리만 중앙 기준으로 균등 크롭합니다.
+    """
+    src_w = cropped_source_rect.width
+    src_h = cropped_source_rect.height
+    slot_w = slot_rect.width
+    slot_h = slot_rect.height
+    if src_w <= 0 or src_h <= 0 or slot_w <= 0 or slot_h <= 0:
+        return cropped_source_rect
+
+    src_ratio = src_w / src_h
+    slot_ratio = slot_w / slot_h
+
+    if src_ratio > slot_ratio:
+        # 원본이 슬롯보다 가로로 더 넓음 -> 세로 유지, 좌우 가장자리 균등 크롭
+        target_w = max(1, min(src_w, int(round(src_h * slot_ratio))))
+        trim_x = (src_w - target_w) // 2
+        return Rect(
+            left=cropped_source_rect.left + trim_x,
+            top=cropped_source_rect.top,
+            right=cropped_source_rect.left + trim_x + target_w,
+            bottom=cropped_source_rect.bottom,
+        )
+
+    if src_ratio < slot_ratio:
+        # 원본이 슬롯보다 세로로 더 길음 -> 가로 유지, 상하 가장자리 균등 크롭
+        target_h = max(1, min(src_h, int(round(src_w / slot_ratio))))
+        trim_y = (src_h - target_h) // 2
+        return Rect(
+            left=cropped_source_rect.left,
+            top=cropped_source_rect.top + trim_y,
+            right=cropped_source_rect.right,
+            bottom=cropped_source_rect.top + trim_y + target_h,
+        )
+
+    return cropped_source_rect
+
+
 def resolve_target_aspect_ratio(
     slot_config: SlotConfig,
     cropped_source_rect: Rect,
 ) -> float | None:
     """슬롯 설정으로부터 목표 가로/세로 비율(float)을 계산합니다.
 
-    '영역 꽉 채우기 (Fill)' 모드일 때는 None을 반환합니다.
+    '비율 유지 채우기 (Cover)' 및 '강제 늘리기 (Stretch)' 모드에서는
+    슬롯 전체를 채우므로 None을 반환합니다.
     """
     preset = slot_config.aspect_preset
 
-    if preset == PRESET_FILL:
+    if preset in (PRESET_COVER, PRESET_STRETCH):
         return None
 
     if preset == PRESET_CUSTOM:
