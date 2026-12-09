@@ -287,6 +287,7 @@ class TestSplitLayout(unittest.TestCase):
                 self.assertIn("scheduleStallRecovery", auto_html)
                 self.assertIn("recoverFromFreeze", auto_html)
                 self.assertIn("frozenSeconds", auto_html)
+                self.assertIn("__splitScreenNextVideo", auto_html)
 
                 # 4. 동일 설정 재호출 시 기존 파일 mtime을 유지하며 디스크 쓰기를 건너뛰는지 확인
                 auto_file = next(

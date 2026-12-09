@@ -69,6 +69,7 @@ class SlotControlTab(ttk.Frame):
         on_fit_window: Callable[[SlotControlTab], None] | None = None,
         on_open_web_login: Callable[[SlotControlTab], None] | None = None,
         on_reload_web: Callable[[SlotControlTab], None] | None = None,
+        on_next_video: Callable[[SlotControlTab], None] | None = None,
     ) -> None:
         super().__init__(parent, padding=10)
         self._windows: list[WindowInfo] = []
@@ -76,6 +77,7 @@ class SlotControlTab(ttk.Frame):
         self._on_fit_window = on_fit_window
         self._on_open_web_login = on_open_web_login
         self._on_reload_web = on_reload_web
+        self._on_next_video = on_next_video
 
         # 소스 유형 선택 변수 (외부 창 DWM / 웹 URL 내장 브라우저)
         self.source_type_var = tk.StringVar(value=SOURCE_TYPE_WINDOW)
@@ -433,6 +435,12 @@ class SlotControlTab(ttk.Frame):
 
         ttk.Button(
             video_opt_row,
+            text="다음 동영상",
+            command=self._on_next_video_clicked,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+
+        ttk.Button(
+            video_opt_row,
             text="처음부터 재생",
             command=self._on_reload_web_clicked,
         ).pack(side=tk.LEFT)
@@ -563,6 +571,10 @@ class SlotControlTab(ttk.Frame):
     def _on_reload_web_clicked(self) -> None:
         if self._on_reload_web is not None:
             self._on_reload_web(self)
+
+    def _on_next_video_clicked(self) -> None:
+        if self._on_next_video is not None:
+            self._on_next_video(self)
 
     def set_web_url(self, url: str) -> None:
         """웹 URL 입력칸 값을 갱신합니다."""
@@ -896,6 +908,7 @@ class SplitScreenControllerApp:
                 on_fit_window=self._fit_source_window_to_slot,
                 on_open_web_login=self._open_web_login_popup,
                 on_reload_web=self._reload_web_slot,
+                on_next_video=self._next_video_slot,
             )
             tab.set_windows(self._windows)
             self._slot_tabs.append(tab)
@@ -956,7 +969,7 @@ class SplitScreenControllerApp:
         self._login_popups.append(popup)
 
     def _reload_web_slot(self, tab: SlotControlTab) -> None:
-        """선택된 탭에 대응하는 외부 디스플레이 웹 슬롯을 즉시 새로고침합니다."""
+        """선택된 탭에 대응하는 외부 디스플레이 웹/동영상 슬롯을 즉시 새로고침합니다."""
         if not self._viewer.is_running:
             messagebox.showinfo("출력 중 아님", "먼저 디스플레이 출력을 시작해 주세요.")
             return
@@ -965,7 +978,21 @@ class SplitScreenControllerApp:
         except ValueError:
             return
         self._viewer.reload_web_slot(idx)
-        self._set_status(f"슬롯 {idx + 1} 웹 페이지를 새로고침했습니다.")
+        self._set_status(f"슬롯 {idx + 1} 화면을 새로고침했습니다.")
+
+    def _next_video_slot(self, tab: SlotControlTab) -> None:
+        """선택된 탭의 로컬 동영상 재생목록을 즉시 다음 동영상으로 넘깁니다."""
+        if not self._viewer.is_running:
+            messagebox.showinfo("출력 중 아님", "먼저 디스플레이 출력을 시작해 주세요.")
+            return
+        try:
+            idx = self._slot_tabs.index(tab)
+        except ValueError:
+            return
+        if self._viewer.next_video_slot(idx):
+            self._set_status(f"슬롯 {idx + 1} 다음 동영상으로 전환했습니다.")
+        else:
+            self._set_status(f"슬롯 {idx + 1} 동영상 플레이어가 아직 준비 중입니다.")
 
     def _fit_source_window_to_slot(self, tab: SlotControlTab) -> None:
         """원본 창의 가로:세로 비율을 현재 디스플레이·레이아웃 슬롯 비율에 맞게 리사이즈합니다."""

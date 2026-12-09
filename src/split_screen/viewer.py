@@ -376,11 +376,20 @@ class SignageViewer:
             self._destroy_web_slot(idx)
 
     def reload_web_slot(self, slot_idx: int) -> None:
-        """지정한 인덱스의 웹 슬롯을 즉시 새로고침합니다."""
+        """지정한 인덱스의 웹/동영상 슬롯을 즉시 새로고침합니다."""
         entry = self._web_slots.get(slot_idx)
         if entry is not None:
             entry.host.reload()
             entry.last_refresh_ts = time.monotonic()
+
+    def next_video_slot(self, slot_idx: int) -> bool:
+        """지정한 인덱스의 로컬 동영상 슬롯을 즉시 다음 동영상으로 넘깁니다."""
+        entry = self._web_slots.get(slot_idx)
+        if entry is None or not entry.host.is_ready:
+            return False
+        return entry.host.execute_script(
+            "window.__splitScreenNextVideo && window.__splitScreenNextVideo();"
+        )
 
     def reload_all_web_slots(self) -> None:
         """현재 활성화된 모든 웹 슬롯을 즉시 새로고침합니다 (로그인 후 세션 반영용)."""

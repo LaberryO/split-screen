@@ -274,9 +274,9 @@ def build_local_video_player_url(
     video_uris = [p.as_uri() for p in resolved_paths]
 
     # 설정 조합별 해시 파일명으로 캐시 충돌 방지 및 목록/옵션 변경 시 즉시 리로드 유도
-    # 템플릿 버전(v3)을 해시에 포함해 워치독 스크립트 업데이트 시 기존 캐시와 자동 분리
+    # 템플릿 버전(v4)을 해시에 포함해 다음 동영상 제어 함수 추가 시 기존 캐시와 자동 분리
     key = (
-        "v3|"
+        "v4|"
         + "|".join(str(p) for p in resolved_paths)
         + f"|{int(loop)}|{int(muted)}|{object_fit}"
     )
@@ -477,7 +477,18 @@ def build_local_video_player_url(
       if (nextIdx < playlist.length) {{
         playIndex(nextIdx);
       }} else if (loopAll) {{
-        playIndex(0);
+        // 컨트롤러의 '다음 동영상' 버튼에서 ExecuteScript로 호출하는 전역 함수
+    window.__splitScreenNextVideo = () => {{
+      if (!playlist.length) return;
+      if (playlist.length === 1) {{
+        v.currentTime = 0;
+        tryPlay();
+        return;
+      }}
+      playIndex((currentIdx + 1) % playlist.length);
+    }};
+
+    playIndex(0);
       }}
     }});
 
@@ -494,6 +505,17 @@ def build_local_video_player_url(
         }}
       }}
     }});
+
+    // 컨트롤러의 '다음 동영상' 버튼에서 ExecuteScript로 호출하는 전역 함수
+    window.__splitScreenNextVideo = () => {{
+      if (!playlist.length) return;
+      if (playlist.length === 1) {{
+        v.currentTime = 0;
+        tryPlay();
+        return;
+      }}
+      playIndex((currentIdx + 1) % playlist.length);
+    }};
 
     playIndex(0);
   </script>
@@ -672,6 +694,7 @@ class WebView2Host:
     # ICoreWebView2 vtable 인덱스
     _WV_GET_SOURCE = 4
     _WV_NAVIGATE = 5
+    _WV_EXECUTE_SCRIPT = 29
     _WV_RELOAD = 31
 
     def __init__(
@@ -859,6 +882,20 @@ class WebView2Host:
             ctypes.c_long,
         )
         reload_fn(self._webview_ptr)
+
+    def execute_script(self, script: str) -> bool:
+        """현재 WebView2 문서 컨텍스트에서 JavaScript를 비동기로 실행합니다."""
+        if not self._webview_ptr or self._closed or not script:
+            return False
+        exec_fn = _vtable_fn(
+            self._webview_ptr,
+            self._WV_EXECUTE_SCRIPT,
+            ctypes.c_long,
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+        )
+        hr = exec_fn(self._webview_ptr, script, None)
+        return hr == S_OK
 
     def get_source_url(self) -> str:
         """현재 WebView2가 표시 중인 실제 URL을 조회합니다."""
