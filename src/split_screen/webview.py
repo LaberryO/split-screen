@@ -258,11 +258,19 @@ def build_local_video_player_url(
     if not resolved_paths:
         return ""
 
-    fit_css = object_fit if object_fit in ("contain", "cover", "fill") else "contain"
+    is_auto_fullscreen = object_fit == "auto_fullscreen"
+    fit_css = (
+        "contain"
+        if is_auto_fullscreen
+        else (object_fit if object_fit in ("contain", "cover", "fill") else "contain")
+    )
     video_uris = [p.as_uri() for p in resolved_paths]
 
     # 설정 조합별 해시 파일명으로 캐시 충돌 방지 및 목록/옵션 변경 시 즉시 리로드 유도
-    key = "|".join(str(p) for p in resolved_paths) + f"|{int(loop)}|{int(muted)}|{fit_css}"
+    key = (
+        "|".join(str(p) for p in resolved_paths)
+        + f"|{int(loop)}|{int(muted)}|{object_fit}"
+    )
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
     player_dir = get_default_user_data_folder().parent / "video_players"
@@ -274,6 +282,7 @@ def build_local_video_player_url(
     muted_attr = " muted" if muted else ""
     playlist_json = json.dumps(video_uris, ensure_ascii=False)
     loop_js = "true" if loop else "false"
+    auto_fs_js = "true" if is_auto_fullscreen else "false"
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="ko">
@@ -304,9 +313,23 @@ def build_local_video_player_url(
   <script>
     const playlist = {playlist_json};
     const loopAll = {loop_js};
+    const autoFullscreen = {auto_fs_js};
     const v = document.getElementById('v');
     let currentIdx = 0;
     let consecutiveErrors = 0;
+
+    const reportOrientation = () => {{
+      if (!autoFullscreen || !v.videoWidth || !v.videoHeight) return;
+      // 가로형(width > height)은 전체화면 확장 신호(#landscape), 세로/정방형은 슬롯 원본 비율(#portrait)
+      const tag = (v.videoWidth > v.videoHeight) ? '#landscape' : '#portrait';
+      if (window.location.hash !== tag) {{
+        try {{
+          window.history.replaceState(null, '', tag);
+        }} catch (_e) {{
+          window.location.hash = tag;
+        }}
+      }}
+    }};
 
     const tryPlay = () => {{
       const p = v.play();
@@ -327,8 +350,11 @@ def build_local_video_player_url(
       tryPlay();
     }};
 
+    v.addEventListener('loadedmetadata', reportOrientation);
+
     v.addEventListener('playing', () => {{
       consecutiveErrors = 0;
+      reportOrientation();
     }});
 
     v.addEventListener('ended', () => {{

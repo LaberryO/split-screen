@@ -401,7 +401,7 @@ class SlotControlTab(ttk.Frame):
             textvariable=self.video_fit_var,
             values=list(VIDEO_FIT_MODES.keys()),
             state="readonly",
-            width=22,
+            width=28,
         )
         video_fit_combo.pack(side=tk.LEFT, padx=(0, 10))
         video_fit_combo.bind("<<ComboboxSelected>>", self._notify_change)

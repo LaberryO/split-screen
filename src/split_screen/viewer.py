@@ -23,6 +23,7 @@ from .layout import (
     SOURCE_TYPE_VIDEO,
     SOURCE_TYPE_WEB,
     SlotConfig,
+    VIDEO_FIT_AUTO_FULLSCREEN,
     VIDEO_FIT_MODES,
     compute_cover_source_rect,
     compute_destination_rect,
@@ -97,6 +98,7 @@ class _WebSlotEntry:
     zoom: float
     rect: Rect
     last_refresh_ts: float
+    visible: bool = True
     error: str | None = None
 
 
@@ -170,7 +172,7 @@ def _get_source_dimensions(
 class SignageViewer:
     """사이니지 디스플레이에 N분할 격자 DWM 미러링 화면을 출력하는 뷰어 클래스."""
 
-    REFRESH_INTERVAL_MS = 500  # 원본 창 크기 변화 추적 주기 (ms)
+    REFRESH_INTERVAL_MS = 300  # 원본 창 크기 변화 및 동영상 방향(가로/세로) 감지 주기 (ms)
 
     def __init__(
         self,
@@ -384,6 +386,23 @@ class SignageViewer:
             entry.host.reload()
             entry.last_refresh_ts = now
 
+    def _detect_fullscreen_video_slot(self, slot_count: int) -> int | None:
+        """'자동 (세로:원본 / 가로:전체화면)' 모드에서 현재 가로형(#landscape)을 재생 중인 슬롯을 찾습니다."""
+        for idx in range(slot_count):
+            if idx >= len(self._slot_bindings):
+                continue
+            cfg = self._slot_bindings[idx].config
+            if (
+                cfg.source_type == SOURCE_TYPE_VIDEO
+                and cfg.video_fit == VIDEO_FIT_AUTO_FULLSCREEN
+            ):
+                entry = self._web_slots.get(idx)
+                if entry is not None and entry.host.is_ready:
+                    src_url = entry.host.get_source_url()
+                    if src_url.endswith("#landscape"):
+                        return idx
+        return None
+
     def _sync_thumbnails(self) -> None:
         """현재 레이아웃의 모든 슬롯에 대해 DWM 썸네일 및 내장 WebView2를 동기화합니다."""
         if not self.is_running or self._layout_config is None or not self._dest_hwnd:
@@ -398,6 +417,15 @@ class SignageViewer:
         for stale_idx in [idx for idx in self._web_slots if idx >= slot_count]:
             self._destroy_web_slot(stale_idx)
 
+        # 가로형 동영상 전체화면 점유 여부 확인
+        fullscreen_slot_idx = self._detect_fullscreen_video_slot(slot_count)
+        full_canvas_rect = Rect(
+            left=0,
+            top=0,
+            right=self._layout_config.canvas_width,
+            bottom=self._layout_config.canvas_height,
+        )
+
         warnings: list[str] = []
         for idx, slot_rect in enumerate(slot_rects):
             binding = (
@@ -407,11 +435,16 @@ class SignageViewer:
             )
             if binding.config.source_type in (SOURCE_TYPE_WEB, SOURCE_TYPE_VIDEO):
                 self._unregister_slot(idx)
+                is_fs_owner = fullscreen_slot_idx == idx
+                is_hidden = fullscreen_slot_idx is not None and not is_fs_owner
+                effective_rect = full_canvas_rect if is_fs_owner else slot_rect
                 self._update_single_web_slot(
                     slot_idx=idx,
                     binding=binding,
-                    slot_rect=slot_rect,
+                    slot_rect=effective_rect,
                     warnings=warnings,
+                    visible=not is_hidden,
+                    raise_top=is_fs_owner,
                 )
             else:
                 self._destroy_web_slot(idx)
@@ -420,6 +453,7 @@ class SignageViewer:
                     binding=binding,
                     slot_rect=slot_rect,
                     warnings=warnings,
+                    visible=(fullscreen_slot_idx is None),
                 )
 
         if self._on_status is not None:
@@ -433,8 +467,13 @@ class SignageViewer:
                     else ""
                 )
                 grid_text = f"{self._layout_config.rows}x{self._layout_config.cols}"
+                fs_suffix = (
+                    f" [슬롯 {fullscreen_slot_idx + 1} 가로형 전체화면]"
+                    if fullscreen_slot_idx is not None
+                    else ""
+                )
                 self._on_status(
-                    f"출력 중 [{grid_text}]: {disp_text}  (종료: 중지 버튼 또는 디스플레이 ESC)"
+                    f"출력 중 [{grid_text}]{fs_suffix}: {disp_text}  (종료: 중지 버튼 또는 디스플레이 ESC)"
                 )
 
     def _update_single_web_slot(
@@ -443,6 +482,8 @@ class SignageViewer:
         binding: SlotBinding,
         slot_rect: Rect,
         warnings: list[str],
+        visible: bool = True,
+        raise_top: bool = False,
     ) -> None:
         """단일 슬롯에 내장 Edge WebView2를 배치하고 URL·배율·자동 새로고침을 갱신합니다."""
         if self._window is None:
@@ -516,7 +557,12 @@ class SignageViewer:
                 zoom=zoom,
                 rect=slot_rect,
                 last_refresh_ts=time.monotonic(),
+                visible=visible,
             )
+            if not visible:
+                frame.lower()
+            elif raise_top:
+                frame.lift()
             self._web_slots[slot_idx] = entry
         else:
             # 슬롯 좌표나 크기가 바뀌었을 때만 프레임 및 WebView2 Bounds 갱신
@@ -545,6 +591,16 @@ class SignageViewer:
                 entry.host.reload()
                 entry.last_refresh_ts = time.monotonic()
 
+            if entry.visible != visible:
+                entry.visible = visible
+                entry.host.set_visible(visible)
+                if visible:
+                    entry.frame.lift()
+                else:
+                    entry.frame.lower()
+            elif raise_top and visible:
+                entry.frame.lift()
+
         if entry.error:
             warnings.append(f"[{binding.name}] {entry.error}")
 
@@ -554,6 +610,7 @@ class SignageViewer:
         binding: SlotBinding,
         slot_rect: Rect,
         warnings: list[str],
+        visible: bool = True,
     ) -> None:
         """단일 슬롯의 썸네일 등록 및 위치/독립 비율/크롭을 갱신합니다."""
         source_hwnd = binding.hwnd
@@ -651,7 +708,7 @@ class SignageViewer:
             dest_rect.bottom,
         )
         props.opacity = 255
-        props.fVisible = True
+        props.fVisible = bool(visible)
         props.fSourceClientAreaOnly = bool(slot_config.client_area_only)
 
         hr = self._dwmapi.DwmUpdateThumbnailProperties(

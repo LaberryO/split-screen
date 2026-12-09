@@ -107,14 +107,16 @@ SOURCE_TYPES: tuple[str, ...] = (
     SOURCE_TYPE_VIDEO,
 )
 
-# 로컬 동영상 화면 맞춤(CSS object-fit) 상수
+# 로컬 동영상 화면 맞춤(CSS object-fit / 자동 전체화면) 상수
 VIDEO_FIT_CONTAIN = "비율 유지 맞춤 (Contain)"
 VIDEO_FIT_COVER = "비율 유지 채우기 (Cover)"
 VIDEO_FIT_FILL = "강제 늘리기 (Fill)"
+VIDEO_FIT_AUTO_FULLSCREEN = "자동 (세로:원본 / 가로:전체화면)"
 VIDEO_FIT_MODES: dict[str, str] = {
     VIDEO_FIT_CONTAIN: "contain",
     VIDEO_FIT_COVER: "cover",
     VIDEO_FIT_FILL: "fill",
+    VIDEO_FIT_AUTO_FULLSCREEN: "auto_fullscreen",
 }
 
 

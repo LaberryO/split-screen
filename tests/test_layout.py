@@ -261,6 +261,24 @@ class TestSplitLayout(unittest.TestCase):
                 self.assertNotIn("controls", multi_html)
                 self.assertNotIn("playsinline loop", multi_html)
 
+                # 3. 자동 전체화면 모드(세로:원본 / 가로:전체화면): #landscape/#portrait 보고 스크립트 포함
+                uri_auto = build_local_video_player_url(
+                    [str(mp4_1), str(mp4_2)],
+                    loop=True,
+                    muted=True,
+                    object_fit="auto_fullscreen",
+                )
+                self.assertTrue(uri_auto.startswith("file:///"))
+                auto_html = next(
+                    f.read_text(encoding="utf-8")
+                    for f in (tmp_dir / "video_players").glob("player_*.html")
+                    if f.resolve().as_uri() == uri_auto
+                )
+                self.assertIn("const autoFullscreen = true;", auto_html)
+                self.assertIn("#landscape", auto_html)
+                self.assertIn("#portrait", auto_html)
+                self.assertIn("object-fit: contain;", auto_html)
+
 
 if __name__ == "__main__":
     unittest.main()
