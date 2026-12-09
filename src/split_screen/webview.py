@@ -267,15 +267,22 @@ def build_local_video_player_url(
     video_uris = [p.as_uri() for p in resolved_paths]
 
     # 설정 조합별 해시 파일명으로 캐시 충돌 방지 및 목록/옵션 변경 시 즉시 리로드 유도
+    # 템플릿 버전(v2)을 해시에 포함해 스크립트 업데이트 시 기존 캐시와 자동 분리
     key = (
-        "|".join(str(p) for p in resolved_paths)
+        "v2|"
+        + "|".join(str(p) for p in resolved_paths)
         + f"|{int(loop)}|{int(muted)}|{object_fit}"
     )
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
     player_dir = get_default_user_data_folder().parent / "video_players"
-    player_dir.mkdir(parents=True, exist_ok=True)
     html_path = player_dir / f"player_{digest}.html"
+
+    # 이미 동일한 설정의 플레이어 HTML이 존재하면 불필요한 디스크 쓰기를 건너뜀
+    if html_path.is_file():
+        return html_path.resolve().as_uri()
+
+    player_dir.mkdir(parents=True, exist_ok=True)
 
     # 단일 파일 + 반복 재생 시 HTML loop 속성까지 함께 사용해 끊김 최소화
     single_loop_attr = " loop" if (loop and len(video_uris) == 1) else ""
@@ -317,6 +324,14 @@ def build_local_video_player_url(
     const v = document.getElementById('v');
     let currentIdx = 0;
     let consecutiveErrors = 0;
+    let stallTimer = null;
+
+    const clearStallTimer = () => {{
+      if (stallTimer !== null) {{
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }}
+    }};
 
     const reportOrientation = () => {{
       if (!autoFullscreen || !v.videoWidth || !v.videoHeight) return;
@@ -342,8 +357,20 @@ def build_local_video_player_url(
       }}
     }};
 
+    const scheduleStallRecovery = () => {{
+      if (stallTimer !== null) return;
+      // 2초 이상 버퍼링/정지 상태가 지속되면 재생 재개 시도
+      stallTimer = setTimeout(() => {{
+        stallTimer = null;
+        if (!document.hidden && !v.ended) {{
+          tryPlay();
+        }}
+      }}, 2000);
+    }};
+
     const playIndex = (idx) => {{
       if (!playlist.length) return;
+      clearStallTimer();
       currentIdx = idx;
       v.src = playlist[currentIdx];
       v.load();
@@ -354,10 +381,33 @@ def build_local_video_player_url(
 
     v.addEventListener('playing', () => {{
       consecutiveErrors = 0;
+      clearStallTimer();
       reportOrientation();
     }});
 
+    v.addEventListener('waiting', scheduleStallRecovery);
+    v.addEventListener('stalled', scheduleStallRecovery);
+
+    v.addEventListener('pause', () => {{
+      // 전체화면 전환이나 포커스 변경 등으로 의도치 않게 일시정지된 경우 자동 복구
+      if (!document.hidden && !v.ended) {{
+        setTimeout(() => {{
+          if (!document.hidden && v.paused && !v.ended) {{
+            tryPlay();
+          }}
+        }}, 250);
+      }}
+    }});
+
+    document.addEventListener('visibilitychange', () => {{
+      // 숨겨졌다가 다시 표시될 때 자동 재생 재개
+      if (!document.hidden && v.paused && !v.ended) {{
+        tryPlay();
+      }}
+    }});
+
     v.addEventListener('ended', () => {{
+      clearStallTimer();
       if (playlist.length <= 1) {{
         if (loopAll) {{
           v.currentTime = 0;
@@ -375,6 +425,7 @@ def build_local_video_player_url(
 
     v.addEventListener('error', () => {{
       // 재생 불가능한 파일이 섞여 있을 때 무한 루프를 막으며 다음 항목으로 스킵
+      clearStallTimer();
       consecutiveErrors += 1;
       if (playlist.length > 1 && consecutiveErrors < playlist.length) {{
         const nextIdx = (currentIdx + 1) % playlist.length;

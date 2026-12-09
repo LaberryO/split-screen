@@ -99,6 +99,7 @@ class _WebSlotEntry:
     rect: Rect
     last_refresh_ts: float
     visible: bool = True
+    video_key: tuple[object, ...] | None = None
     error: str | None = None
 
 
@@ -489,22 +490,39 @@ class SignageViewer:
         if self._window is None:
             return
 
+        existing_entry = self._web_slots.get(slot_idx)
+        video_key: tuple[object, ...] | None = None
+
         if binding.config.source_type == SOURCE_TYPE_VIDEO:
             raw_paths = (
-                list(binding.config.video_paths)
+                tuple(binding.config.video_paths)
                 if binding.config.video_paths
-                else ([binding.config.video_path.strip()] if binding.config.video_path.strip() else [])
+                else ((binding.config.video_path.strip(),) if binding.config.video_path.strip() else ())
             )
             if not raw_paths:
                 self._destroy_web_slot(slot_idx)
                 return
             fit_css = VIDEO_FIT_MODES.get(binding.config.video_fit, "contain")
-            url = build_local_video_player_url(
-                video_paths=raw_paths,
-                loop=binding.config.video_loop,
-                muted=binding.config.video_muted,
-                object_fit=fit_css,
+            video_key = (
+                raw_paths,
+                bool(binding.config.video_loop),
+                bool(binding.config.video_muted),
+                fit_css,
             )
+            # 설정 키가 동일하면 매 300ms 틱마다 파일시스템 조회/HTML 생성을 반복하지 않고 기존 URL 재사용
+            if (
+                existing_entry is not None
+                and existing_entry.video_key == video_key
+                and existing_entry.url
+            ):
+                url = existing_entry.url
+            else:
+                url = build_local_video_player_url(
+                    video_paths=raw_paths,
+                    loop=binding.config.video_loop,
+                    muted=binding.config.video_muted,
+                    object_fit=fit_css,
+                )
             if not url:
                 self._destroy_web_slot(slot_idx)
                 warnings.append(f"[{binding.name}] 재생 가능한 동영상 파일을 찾을 수 없습니다")
@@ -520,7 +538,7 @@ class SignageViewer:
             self._destroy_web_slot(slot_idx)
             return
 
-        entry = self._web_slots.get(slot_idx)
+        entry = existing_entry
         if entry is None or not entry.frame.winfo_exists():
             self._destroy_web_slot(slot_idx)
             frame = tk.Frame(
@@ -558,6 +576,7 @@ class SignageViewer:
                 rect=slot_rect,
                 last_refresh_ts=time.monotonic(),
                 visible=visible,
+                video_key=video_key,
             )
             if not visible:
                 frame.lower()
@@ -579,9 +598,12 @@ class SignageViewer:
 
             if entry.url != url:
                 entry.url = url
+                entry.video_key = video_key
                 entry.error = None
                 entry.host.navigate(url)
                 entry.last_refresh_ts = time.monotonic()
+            else:
+                entry.video_key = video_key
 
             if abs(entry.zoom - zoom) > 1e-4:
                 entry.zoom = zoom

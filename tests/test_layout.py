@@ -278,6 +278,24 @@ class TestSplitLayout(unittest.TestCase):
                 self.assertIn("#landscape", auto_html)
                 self.assertIn("#portrait", auto_html)
                 self.assertIn("object-fit: contain;", auto_html)
+                self.assertIn("visibilitychange", auto_html)
+                self.assertIn("scheduleStallRecovery", auto_html)
+
+                # 4. 동일 설정 재호출 시 기존 파일 mtime을 유지하며 디스크 쓰기를 건너뛰는지 확인
+                auto_file = next(
+                    f
+                    for f in (tmp_dir / "video_players").glob("player_*.html")
+                    if f.resolve().as_uri() == uri_auto
+                )
+                mtime_before = auto_file.stat().st_mtime_ns
+                uri_auto_again = build_local_video_player_url(
+                    [str(mp4_1), str(mp4_2)],
+                    loop=True,
+                    muted=True,
+                    object_fit="auto_fullscreen",
+                )
+                self.assertEqual(uri_auto_again, uri_auto)
+                self.assertEqual(auto_file.stat().st_mtime_ns, mtime_before)
 
 
 if __name__ == "__main__":
