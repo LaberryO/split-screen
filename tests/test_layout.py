@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from split_screen.display import DEVMODEW
 from split_screen.layout import (
     CROP_UNIT_DPI_PX,
     CROP_UNIT_PERCENT,
@@ -193,6 +194,10 @@ class TestSplitLayout(unittest.TestCase):
     def test_dwm_thumbnail_properties_pack_size(self) -> None:
         """dwmapi.h 1바이트 패킹(_pack_ = 1) 기준 구조체 크기(45바이트)를 검증합니다."""
         self.assertEqual(ctypes.sizeof(DWM_THUMBNAIL_PROPERTIES), 45)
+
+    def test_devmodew_struct_size(self) -> None:
+        """Windows SDK wingdi.h 기준 DEVMODEW 구조체 크기(220바이트)를 검증합니다."""
+        self.assertEqual(ctypes.sizeof(DEVMODEW), 220)
 
     def test_sleep_prevention_and_restore_roundtrip(self) -> None:
         """절전 방지 활성화 및 원상복구가 오류 없이 동작하고 중복 복구도 안전한지 확인합니다."""

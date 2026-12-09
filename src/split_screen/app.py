@@ -15,7 +15,18 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
-from .display import DisplayInfo, enumerate_displays
+from .display import (
+    DisplayInfo,
+    DisplayMode,
+    change_display_mode,
+    enumerate_display_modes,
+    enumerate_displays,
+    get_current_display_mode,
+    has_modified_display_mode,
+    restore_all_display_modes,
+    restore_display_mode,
+    set_auto_restore_display_on_exit,
+)
 from .layout import (
     ASPECT_PRESETS,
     CROP_UNITS,
@@ -662,6 +673,7 @@ class SplitScreenControllerApp:
         self.root.resizable(False, False)
 
         self._displays: list[DisplayInfo] = []
+        self._display_modes: list[DisplayMode] = []
         self._windows: list[WindowInfo] = []
         self._slot_tabs: list[SlotControlTab] = []
         self._login_popups: list[WebLoginPopup] = []
@@ -674,6 +686,8 @@ class SplitScreenControllerApp:
 
         # 디스플레이 및 공통 레이아웃 변수
         self.display_var = tk.StringVar()
+        self.resolution_var = tk.StringVar()
+        self.auto_restore_res_var = tk.BooleanVar(value=True)
         self.edid_detail_var = tk.StringVar(value="디스플레이 정보를 불러오는 중...")
         self.layout_var = tk.StringVar(value=DEFAULT_LAYOUT_LABEL)
         self.divider_width_var = tk.StringVar(value="2")
@@ -714,11 +728,48 @@ class SplitScreenControllerApp:
             row=0, column=2, sticky="e"
         )
 
+        # 지원 해상도 드롭다운 + 임시 적용/원복 + 종료 시 자동 복구
+        ttk.Label(disp_frame, text="지원 해상도:").grid(
+            row=1, column=0, sticky="w", pady=(6, 0)
+        )
+        res_row = ttk.Frame(disp_frame)
+        res_row.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=(6, 0))
+        res_row.columnconfigure(0, weight=1)
+
+        self.resolution_combo = ttk.Combobox(
+            res_row,
+            textvariable=self.resolution_var,
+            state="readonly",
+            width=30,
+        )
+        self.resolution_combo.grid(row=0, column=0, sticky="ew")
+
+        ttk.Button(
+            res_row,
+            text="해상도 적용",
+            command=self._apply_selected_resolution,
+        ).grid(row=0, column=1, padx=(6, 4))
+
+        self.restore_res_btn = ttk.Button(
+            res_row,
+            text="원래 해상도 복구",
+            command=self._restore_selected_resolution,
+            state="disabled",
+        )
+        self.restore_res_btn.grid(row=0, column=2, padx=(0, 8))
+
+        ttk.Checkbutton(
+            res_row,
+            text="종료 시 원복",
+            variable=self.auto_restore_res_var,
+            command=self._on_auto_restore_res_toggled,
+        ).grid(row=0, column=3, sticky="e")
+
         ttk.Label(
             disp_frame,
             textvariable=self.edid_detail_var,
             foreground="#444444",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         # --------------------------------------------------------------
         # 2. 분할 레이아웃 선택 드롭다운 영역
@@ -1017,7 +1068,7 @@ class SplitScreenControllerApp:
         return None
 
     def _on_display_selected(self, _event: object = None) -> None:
-        """선택된 디스플레이의 EDID 네이티브 해상도·물리 크기 정보를 표시합니다."""
+        """선택된 디스플레이의 EDID 네이티브 해상도·물리 크기 정보 및 지원 해상도 목록을 표시합니다."""
         disp = self._get_selected_display()
         if disp is None:
             return
@@ -1033,6 +1084,71 @@ class SplitScreenControllerApp:
             f"EDID 네이티브: {disp.edid_native_width}x{disp.edid_native_height} "
             f"({disp.aspect_ratio_text}) | 물리 크기: {phys_text}"
         )
+        self._refresh_resolution_dropdown(disp)
+
+    def _refresh_resolution_dropdown(self, disp: DisplayInfo) -> None:
+        """선택된 디스플레이가 공식 지원하는 32-bit 해상도 목록을 드롭다운에 채웁니다."""
+        modes = enumerate_display_modes(disp.device_name)
+        current = get_current_display_mode(disp.device_name)
+        self._display_modes = modes
+
+        labels: list[str] = []
+        current_idx = 0
+        for idx, mode in enumerate(modes):
+            if current is not None and mode == current:
+                labels.append(f"{mode.label} [현재]")
+                current_idx = idx
+            else:
+                labels.append(mode.label)
+
+        self.resolution_combo["values"] = labels
+        if labels:
+            self.resolution_combo.current(current_idx)
+        else:
+            self.resolution_var.set("")
+
+        self.restore_res_btn.configure(
+            state="normal" if has_modified_display_mode(disp.device_name) else "disabled"
+        )
+
+    def _on_auto_restore_res_toggled(self) -> None:
+        set_auto_restore_display_on_exit(bool(self.auto_restore_res_var.get()))
+
+    def _apply_selected_resolution(self) -> None:
+        """드롭다운에서 선택한 해상도를 디스플레이에 임시 적용(flags=0)하고 뷰어를 갱신합니다."""
+        disp = self._get_selected_display()
+        if disp is None:
+            return
+        idx = self.resolution_combo.current()
+        if not (0 <= idx < len(self._display_modes)):
+            return
+
+        target_mode = self._display_modes[idx]
+        ok, msg = change_display_mode(disp.device_name, target_mode)
+        self._set_status(msg)
+        if not ok:
+            messagebox.showwarning("해상도 변경 실패", msg)
+            return
+
+        # 해상도 변경 후 디스플레이 좌표/크기 재조회 및 실행 중인 뷰어 즉시 반영
+        self.root.after(200, self._sync_after_resolution_change)
+
+    def _restore_selected_resolution(self) -> None:
+        """앱이 변경한 선택 디스플레이의 해상도를 원래 해상도로 복구합니다."""
+        disp = self._get_selected_display()
+        if disp is None:
+            return
+        ok, msg = restore_display_mode(disp.device_name)
+        self._set_status(msg)
+        if not ok:
+            messagebox.showwarning("해상도 복구 실패", msg)
+            return
+        self.root.after(200, self._sync_after_resolution_change)
+
+    def _sync_after_resolution_change(self) -> None:
+        """해상도 변경/복구 직후 디스플레이 목록과 실행 중인 분할 뷰어를 최신 좌표로 동기화합니다."""
+        self.refresh_all()
+        self._live_update_if_running()
 
     def apply_output(self, silent_if_empty: bool = False) -> None:
         """현재 UI 설정으로 디스플레이 출력을 시작하거나 실시간 갱신합니다."""
@@ -1110,7 +1226,7 @@ class SplitScreenControllerApp:
         self.status_var.set(message)
 
     def _on_app_close(self) -> None:
-        """컨트롤러 종료 시 디스플레이 뷰어, WebView2 팝업, DWM 리소스, 절전 설정을 확실히 정리합니다."""
+        """컨트롤러 종료 시 디스플레이 뷰어, WebView2 팝업, 해상도·절전 설정을 확실히 정리합니다."""
         try:
             for popup in list(self._login_popups):
                 popup.close()
@@ -1118,6 +1234,7 @@ class SplitScreenControllerApp:
             self._viewer.stop()
         finally:
             restore_system_sleep()
+            restore_all_display_modes()
             self.root.destroy()
 
 
@@ -1128,5 +1245,6 @@ def run_app() -> None:
         SplitScreenControllerApp(root)
         root.mainloop()
     finally:
-        # 예외나 비정상 종료 시에도 절전/화면 꺼짐 설정 원상복구 보장
+        # 예외나 비정상 종료 시에도 절전 설정 및 임시 변경 해상도 원상복구 보장
         restore_system_sleep()
+        restore_all_display_modes()

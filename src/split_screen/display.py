@@ -7,6 +7,7 @@ Windows 디스플레이 해상도를 직접 변경하지 않고, 연결된 모�
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -471,3 +472,245 @@ def enumerate_displays() -> list[DisplayInfo]:
     # HDMI 보조 모니터가 목록 최상단에 오도록 정렬
     displays.sort(key=lambda d: (d.is_primary, not d.is_hdmi, d.left, d.top))
     return displays
+
+
+# ---------------------------------------------------------------------------
+# 디스플레이 지원 해상도 열거 및 안전한 임시 해상도 변경 / 자동 원상복구
+# ---------------------------------------------------------------------------
+ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
+DM_BITSPERPEL = 0x00040000
+DM_PELSWIDTH = 0x00080000
+DM_PELSHEIGHT = 0x00100000
+DM_DISPLAYFREQUENCY = 0x00400000
+CDS_TEST = 0x00000002
+DISP_CHANGE_SUCCESSFUL = 0
+
+
+class DEVMODEW(ctypes.Structure):
+    """EnumDisplaySettingsW / ChangeDisplaySettingsExW 호출용 Win32 DEVMODEW 구조체 (220 bytes)."""
+
+    _fields_ = [
+        ("dmDeviceName", wintypes.WCHAR * 32),
+        ("dmSpecVersion", wintypes.WORD),
+        ("dmDriverVersion", wintypes.WORD),
+        ("dmSize", wintypes.WORD),
+        ("dmDriverExtra", wintypes.WORD),
+        ("dmFields", wintypes.DWORD),
+        ("dmPosition", POINTL),
+        ("dmDisplayOrientation", wintypes.DWORD),
+        ("dmDisplayFixedOutput", wintypes.DWORD),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", wintypes.WCHAR * 32),
+        ("dmLogPixels", wintypes.WORD),
+        ("dmBitsPerPel", wintypes.DWORD),
+        ("dmPelsWidth", wintypes.DWORD),
+        ("dmPelsHeight", wintypes.DWORD),
+        ("dmDisplayFlags", wintypes.DWORD),
+        ("dmDisplayFrequency", wintypes.DWORD),
+        ("dmICMMethod", wintypes.DWORD),
+        ("dmICMIntent", wintypes.DWORD),
+        ("dmMediaType", wintypes.DWORD),
+        ("dmDitherType", wintypes.DWORD),
+        ("dmReserved1", wintypes.DWORD),
+        ("dmReserved2", wintypes.DWORD),
+        ("dmPanningWidth", wintypes.DWORD),
+        ("dmPanningHeight", wintypes.DWORD),
+    ]
+
+
+@dataclass(frozen=True)
+class DisplayMode:
+    """디스플레이가 지원하는 단일 해상도 및 주사율 정보."""
+
+    width: int
+    height: int
+    refresh_hz: int
+    bits_per_pel: int = 32
+
+    @property
+    def aspect_text(self) -> str:
+        if self.width <= 0 or self.height <= 0:
+            return "-"
+        g = gcd(self.width, self.height)
+        return f"{self.width // g}:{self.height // g}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.width}x{self.height} @ {self.refresh_hz}Hz ({self.aspect_text})"
+
+
+# 앱 실행 중 해상도를 변경한 디스플레이의 최초 원래 해상도 백업 (device_name -> DisplayMode)
+_original_display_modes: dict[str, DisplayMode] = {}
+_auto_restore_display_on_exit: bool = True
+
+
+def set_auto_restore_display_on_exit(enabled: bool) -> None:
+    """프로그램 종료 시 변경된 해상도를 원래대로 자동 복구할지 설정합니다."""
+    global _auto_restore_display_on_exit
+    _auto_restore_display_on_exit = bool(enabled)
+
+
+def has_modified_display_mode(device_name: str | None = None) -> bool:
+    """지정 장치(또는 전체)에 대해 앱이 변경한 해상도 백업이 존재하는지 반환합니다."""
+    if device_name is None:
+        return bool(_original_display_modes)
+    return device_name in _original_display_modes
+
+
+def get_current_display_mode(device_name: str) -> DisplayMode | None:
+    """특정 디스플레이 장치의 현재 적용 중인 해상도와 주사율을 조회합니다."""
+    user32 = ctypes.windll.user32
+    user32.EnumDisplaySettingsW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(DEVMODEW),
+    ]
+    user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(DEVMODEW)
+    if not user32.EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+        return None
+    if dm.dmPelsWidth <= 0 or dm.dmPelsHeight <= 0:
+        return None
+    return DisplayMode(
+        width=int(dm.dmPelsWidth),
+        height=int(dm.dmPelsHeight),
+        refresh_hz=int(dm.dmDisplayFrequency),
+        bits_per_pel=int(dm.dmBitsPerPel or 32),
+    )
+
+
+def enumerate_display_modes(device_name: str) -> list[DisplayMode]:
+    """디스플레이가 공식 지원하는 32-bit 해상도 목록을 고해상도 순으로 반환합니다.
+
+    동일 (width, height)에 주사율이 여러 개 있으면 가장 높은 주사율(60Hz 등)을 우선 선택하고,
+    현재 적용 중인 해상도와 같은 항목은 우선 보존합니다.
+    """
+    user32 = ctypes.windll.user32
+    user32.EnumDisplaySettingsW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(DEVMODEW),
+    ]
+    user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+
+    current = get_current_display_mode(device_name)
+    best_by_res: dict[tuple[int, int], DisplayMode] = {}
+
+    idx = 0
+    while True:
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if not user32.EnumDisplaySettingsW(device_name, idx, ctypes.byref(dm)):
+            break
+        idx += 1
+
+        bpp = int(dm.dmBitsPerPel)
+        w = int(dm.dmPelsWidth)
+        h = int(dm.dmPelsHeight)
+        hz = int(dm.dmDisplayFrequency)
+        if bpp < 32 or w < 640 or h < 480:
+            continue
+
+        key = (w, h)
+        candidate = DisplayMode(width=w, height=h, refresh_hz=hz, bits_per_pel=bpp)
+        prev = best_by_res.get(key)
+        # 현재 활성 모드와 동일한 주사율이거나, 기존보다 높은 주사율이면 채택
+        if prev is None:
+            best_by_res[key] = candidate
+        elif current is not None and candidate == current:
+            best_by_res[key] = candidate
+        elif (current is None or prev != current) and candidate.refresh_hz > prev.refresh_hz:
+            best_by_res[key] = candidate
+
+    if current is not None:
+        best_by_res.setdefault((current.width, current.height), current)
+
+    modes = list(best_by_res.values())
+    # 해상도(가로 x 세로) 내림차순, 주사율 내림차순 정렬
+    modes.sort(key=lambda m: (m.width * m.height, m.width, m.refresh_hz), reverse=True)
+    return modes
+
+
+def _apply_devmode(device_name: str, mode: DisplayMode) -> tuple[bool, str]:
+    """ChangeDisplaySettingsExW로 지정 해상도를 임시 적용(flags=0, 레지스트리 미기록)합니다."""
+    user32 = ctypes.windll.user32
+    user32.ChangeDisplaySettingsExW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(DEVMODEW),
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    user32.ChangeDisplaySettingsExW.restype = wintypes.LONG
+
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(DEVMODEW)
+    dm.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+    dm.dmBitsPerPel = mode.bits_per_pel
+    dm.dmPelsWidth = mode.width
+    dm.dmPelsHeight = mode.height
+    dm.dmDisplayFrequency = mode.refresh_hz
+
+    # 1단계: CDS_TEST로 실제 적용 가능 여부 사전 검증
+    test_res = user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm), None, CDS_TEST, None)
+    if test_res != DISP_CHANGE_SUCCESSFUL:
+        return False, f"해당 해상도는 이 디스플레이에서 적용할 수 없습니다 (code={test_res})."
+
+    # 2단계: flags=0(임시 적용)으로 변경하여 재부팅/비정상 종료 시에도 원래 설정 보호
+    apply_res = user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm), None, 0, None)
+    if apply_res != DISP_CHANGE_SUCCESSFUL:
+        return False, f"해상도 변경에 실패했습니다 (code={apply_res})."
+
+    return True, f"{device_name} 해상도를 {mode.label}(으)로 임시 변경했습니다."
+
+
+def change_display_mode(device_name: str, target_mode: DisplayMode) -> tuple[bool, str]:
+    """디스플레이 해상도를 안전하게 임시 변경하고, 최초 변경 전 원래 해상도를 백업합니다."""
+    current = get_current_display_mode(device_name)
+    if current is not None and current == target_mode:
+        return True, f"이미 현재 해상도({target_mode.label})와 동일합니다."
+
+    # 최초 변경 시 원래 해상도를 기록해 두고, 원래 해상도로 되돌린 경우 백업 정리
+    if device_name not in _original_display_modes and current is not None:
+        _original_display_modes[device_name] = current
+
+    ok, msg = _apply_devmode(device_name, target_mode)
+    if ok:
+        orig = _original_display_modes.get(device_name)
+        if orig is not None and orig == target_mode:
+            _original_display_modes.pop(device_name, None)
+    return ok, msg
+
+
+def restore_display_mode(device_name: str) -> tuple[bool, str]:
+    """지정 디스플레이를 앱 실행 전 원래 해상도로 복구합니다."""
+    orig = _original_display_modes.get(device_name)
+    if orig is None:
+        return True, "복구할 해상도 변경 이력이 없습니다."
+
+    ok, msg = _apply_devmode(device_name, orig)
+    if ok:
+        _original_display_modes.pop(device_name, None)
+        return True, f"{device_name} 원래 해상도({orig.label})로 복구했습니다."
+    return False, msg
+
+
+def restore_all_display_modes(force: bool = False) -> None:
+    """앱이 변경한 모든 디스플레이 해상도를 원래대로 일괄 복구합니다."""
+    if not force and not _auto_restore_display_on_exit:
+        return
+    for dev_name in list(_original_display_modes.keys()):
+        try:
+            restore_display_mode(dev_name)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# 프로세스 종료 시(정상 종료/예외) 변경된 디스플레이 해상도 자동 복구 보장
+atexit.register(restore_all_display_modes)

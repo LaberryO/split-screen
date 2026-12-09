@@ -9,15 +9,17 @@ from __future__ import annotations
 import signal
 
 from .app import run_app
+from .display import restore_all_display_modes
 from .dpi import enable_dpi_awareness
 from .windows import restore_system_sleep
 
 
 def _install_signal_handlers() -> None:
-    """Ctrl+C(SIGINT) 또는 종료 시그널(SIGTERM) 수신 시에도 절전 설정을 원상복구합니다."""
+    """Ctrl+C(SIGINT) 또는 종료 시그널(SIGTERM) 수신 시에도 절전·해상도 설정을 원상복구합니다."""
 
     def _handle_exit_signal(_signum: int, _frame: object) -> None:
         restore_system_sleep()
+        restore_all_display_modes()
         raise SystemExit(0)
 
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -41,3 +43,4 @@ def main() -> None:
         run_app()
     finally:
         restore_system_sleep()
+        restore_all_display_modes()
