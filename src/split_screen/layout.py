@@ -97,6 +97,11 @@ CROP_UNIT_DPI_PX = "DPI 보정 px"  # 96 DPI 기준 논리 픽셀 -> 대상 창 
 CROP_UNIT_PERCENT = "비율 (%)"  # 원본 창 너비/높이 대비 퍼센트(%)
 CROP_UNITS: tuple[str, ...] = (CROP_UNIT_DPI_PX, CROP_UNIT_PERCENT)
 
+# 슬롯 소스 유형 상수 (외부 창 DWM 미러링 vs 내장 Edge WebView2)
+SOURCE_TYPE_WINDOW = "외부 창 (DWM)"
+SOURCE_TYPE_WEB = "웹 URL (내장 브라우저)"
+SOURCE_TYPES: tuple[str, ...] = (SOURCE_TYPE_WINDOW, SOURCE_TYPE_WEB)
+
 
 # ---------------------------------------------------------------------------
 # 데이터 모델
@@ -121,7 +126,7 @@ class Rect:
 
 @dataclass(frozen=True)
 class SlotConfig:
-    """개별 분할 패널의 독립 비율 및 제목 표시줄 크롭 설정."""
+    """개별 분할 패널의 소스 유형(외부 창/웹 URL), 독립 비율 및 크롭 설정."""
 
     aspect_preset: str = PRESET_SOURCE  # ASPECT_PRESETS 키 중 하나
     custom_ratio_w: float = 16.0  # 사용자 지정 비율 가로 값
@@ -132,6 +137,10 @@ class SlotConfig:
     crop_bottom: float = 0.0  # 하단 추가 크롭
     crop_left: float = 0.0  # 좌측 추가 크롭
     crop_right: float = 0.0  # 우측 추가 크롭
+    source_type: str = SOURCE_TYPE_WINDOW  # 슬롯 소스 유형 (외부 창 / 웹 URL)
+    web_url: str = ""  # 웹 URL 소스 선택 시 표시할 주소
+    web_zoom: float = 1.0  # 웹 URL 배율 (0.25 ~ 4.0, 기본 1.0 = 100%)
+    web_refresh_sec: int = 0  # 웹 자동 새로고침 주기(초, 0이면 사용 안 함)
 
 
 @dataclass(frozen=True)

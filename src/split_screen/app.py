@@ -27,10 +27,14 @@ from .layout import (
     LayoutPreset,
     PRESET_CUSTOM,
     PRESET_SOURCE,
+    SOURCE_TYPES,
+    SOURCE_TYPE_WEB,
+    SOURCE_TYPE_WINDOW,
     SlotConfig,
     compute_grid_slots,
 )
 from .viewer import SignageViewer, SlotBinding
+from .webview import WebLoginPopup, is_webview2_available, normalize_web_url
 from .windows import (
     WindowInfo,
     enumerate_windows,
@@ -41,18 +45,25 @@ from .windows import (
 
 
 class SlotControlTab(ttk.Frame):
-    """개별 분할 패널(화면 1..N)의 창 선택·독립 비율·크롭 설정을 담당하는 탭 위젯."""
+    """개별 분할 패널(화면 1..N)의 소스 유형(외부 창/웹 URL)·비율·크롭 설정 탭 위젯."""
 
     def __init__(
         self,
         parent: tk.Misc,
         on_change: Callable[[], None] | None = None,
         on_fit_window: Callable[[SlotControlTab], None] | None = None,
+        on_open_web_login: Callable[[SlotControlTab], None] | None = None,
+        on_reload_web: Callable[[SlotControlTab], None] | None = None,
     ) -> None:
         super().__init__(parent, padding=10)
         self._windows: list[WindowInfo] = []
         self._on_change = on_change
         self._on_fit_window = on_fit_window
+        self._on_open_web_login = on_open_web_login
+        self._on_reload_web = on_reload_web
+
+        # 소스 유형 선택 변수 (외부 창 DWM / 웹 URL 내장 브라우저)
+        self.source_type_var = tk.StringVar(value=SOURCE_TYPE_WINDOW)
 
         # 대상 창 선택 변수
         self.window_var = tk.StringVar()
@@ -71,15 +82,42 @@ class SlotControlTab(ttk.Frame):
         self.crop_right_var = tk.StringVar(value="0")
         self._crop_spinboxes: list[ttk.Spinbox] = []
 
+        # 내장 웹 브라우저(WebView2) 관련 변수
+        self.web_url_var = tk.StringVar(value="")
+        self.web_zoom_pct_var = tk.StringVar(value="100")
+        self.web_refresh_sec_var = tk.StringVar(value="0")
+
         self._build_ui()
 
     def _build_ui(self) -> None:
         """개별 슬롯 컨트롤 위젯을 배치합니다."""
         self.columnconfigure(1, weight=1)
 
+        # 0. 소스 유형 선택 (외부 창 DWM vs 웹 URL 내장 브라우저)
+        ttk.Label(self, text="소스 유형:").grid(row=0, column=0, sticky="w", pady=(0, 8))
+        src_row = ttk.Frame(self)
+        src_row.grid(row=0, column=1, columnspan=3, sticky="w", pady=(0, 8))
+        for src_type in SOURCE_TYPES:
+            ttk.Radiobutton(
+                src_row,
+                text=src_type,
+                value=src_type,
+                variable=self.source_type_var,
+                command=self._on_source_type_changed,
+            ).pack(side=tk.LEFT, padx=(0, 14))
+
+        # ------------------------------------------------------------------
+        # A. 외부 창 (DWM 미러링) 전용 패널
+        # ------------------------------------------------------------------
+        self._window_panel = ttk.Frame(self)
+        self._window_panel.grid(row=1, column=0, columnspan=4, sticky="nsew")
+        self._window_panel.columnconfigure(1, weight=1)
+
         # 1. 외부 프로그램 창 선택 + 슬롯 비율에 원본 창 맞추기 버튼
-        ttk.Label(self, text="대상 창:").grid(row=0, column=0, sticky="w", pady=(0, 8))
-        win_row = ttk.Frame(self)
+        ttk.Label(self._window_panel, text="대상 창:").grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
+        win_row = ttk.Frame(self._window_panel)
         win_row.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 8))
         win_row.columnconfigure(0, weight=1)
 
@@ -100,9 +138,11 @@ class SlotControlTab(ttk.Frame):
         self.fit_window_btn.grid(row=0, column=1, sticky="e", padx=(6, 0))
 
         # 2. 독립 화면 비율(Aspect Ratio) 선택
-        ttk.Label(self, text="독립 비율:").grid(row=1, column=0, sticky="w", pady=(0, 8))
+        ttk.Label(self._window_panel, text="독립 비율:").grid(
+            row=1, column=0, sticky="w", pady=(0, 8)
+        )
         self.aspect_combo = ttk.Combobox(
-            self,
+            self._window_panel,
             textvariable=self.aspect_var,
             values=list(ASPECT_PRESETS.keys()),
             state="readonly",
@@ -112,7 +152,7 @@ class SlotControlTab(ttk.Frame):
         self.aspect_combo.bind("<<ComboboxSelected>>", self._on_aspect_changed)
 
         # 사용자 지정 비율 입력 (Custom 선택 시 활성화)
-        custom_frame = ttk.Frame(self)
+        custom_frame = ttk.Frame(self._window_panel)
         custom_frame.grid(row=1, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(0, 8))
         self.custom_w_entry = ttk.Entry(custom_frame, textvariable=self.custom_w_var, width=5)
         self.custom_w_entry.pack(side=tk.LEFT)
@@ -124,7 +164,7 @@ class SlotControlTab(ttk.Frame):
 
         # 3. 제목 표시줄 숨김 옵션 (Win32 Client Area Only)
         self.client_check = ttk.Checkbutton(
-            self,
+            self._window_panel,
             text="제목 표시줄/테두리 자동 숨김 (Client Area Only)",
             variable=self.client_only_var,
             command=self._notify_change,
@@ -132,8 +172,10 @@ class SlotControlTab(ttk.Frame):
         self.client_check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
         # 4. 추가 여백 크롭 — 단위(DPI 보정 px / 비율 %) 선택 + Spinbox 실시간 반영
-        ttk.Label(self, text="추가 크롭:").grid(row=3, column=0, sticky="w", pady=(0, 6))
-        crop_frame = ttk.Frame(self)
+        ttk.Label(self._window_panel, text="추가 크롭:").grid(
+            row=3, column=0, sticky="w", pady=(0, 6)
+        )
+        crop_frame = ttk.Frame(self._window_panel)
         crop_frame.grid(row=3, column=1, columnspan=3, sticky="w", pady=(0, 6))
 
         self.crop_unit_combo = ttk.Combobox(
@@ -169,8 +211,10 @@ class SlotControlTab(ttk.Frame):
             self._crop_spinboxes.append(spin)
 
         # 5. Chrome/Edge 등 커스텀 상단 바용 빠른 상단 크롭 프리셋 버튼 (DPI 자동 보정 기준)
-        ttk.Label(self, text="상단 크롭 프리셋:").grid(row=4, column=0, sticky="w")
-        preset_frame = ttk.Frame(self)
+        ttk.Label(self._window_panel, text="상단 크롭 프리셋:").grid(
+            row=4, column=0, sticky="w"
+        )
+        preset_frame = ttk.Frame(self._window_panel)
         preset_frame.grid(row=4, column=1, columnspan=3, sticky="w")
 
         for btn_text, top_px in (
@@ -184,8 +228,93 @@ class SlotControlTab(ttk.Frame):
                 command=lambda px=top_px: self._apply_top_crop_preset(px),
             ).pack(side=tk.LEFT, padx=(0, 6))
 
+        # ------------------------------------------------------------------
+        # B. 웹 URL (내장 Edge WebView2) 전용 패널
+        # ------------------------------------------------------------------
+        self._web_panel = ttk.Frame(self)
+        self._web_panel.grid(row=1, column=0, columnspan=4, sticky="nsew")
+        self._web_panel.columnconfigure(1, weight=1)
+
+        ttk.Label(self._web_panel, text="웹 URL:").grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
+        url_row = ttk.Frame(self._web_panel)
+        url_row.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 8))
+        url_row.columnconfigure(0, weight=1)
+
+        self.web_url_entry = ttk.Entry(url_row, textvariable=self.web_url_var, width=44)
+        self.web_url_entry.grid(row=0, column=0, sticky="ew")
+        self.web_url_entry.bind("<Return>", self._notify_change)
+
+        ttk.Button(url_row, text="적용", command=self._notify_change).grid(
+            row=0, column=1, sticky="e", padx=(6, 0)
+        )
+
+        # 배율(%) 및 자동 새로고침(초) 옵션
+        ttk.Label(self._web_panel, text="표시 옵션:").grid(
+            row=1, column=0, sticky="w", pady=(0, 8)
+        )
+        web_opt_row = ttk.Frame(self._web_panel)
+        web_opt_row.grid(row=1, column=1, columnspan=3, sticky="w", pady=(0, 8))
+
+        ttk.Label(web_opt_row, text="배율(%):").pack(side=tk.LEFT, padx=(0, 4))
+        zoom_spin = ttk.Spinbox(
+            web_opt_row,
+            from_=50,
+            to=200,
+            increment=10,
+            textvariable=self.web_zoom_pct_var,
+            width=5,
+            command=self._notify_change,
+        )
+        zoom_spin.pack(side=tk.LEFT, padx=(0, 14))
+        zoom_spin.bind("<Return>", self._notify_change)
+        zoom_spin.bind("<FocusOut>", self._notify_change)
+
+        ttk.Label(web_opt_row, text="자동 새로고침(초, 0=끔):").pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        refresh_spin = ttk.Spinbox(
+            web_opt_row,
+            from_=0,
+            to=3600,
+            increment=10,
+            textvariable=self.web_refresh_sec_var,
+            width=6,
+            command=self._notify_change,
+        )
+        refresh_spin.pack(side=tk.LEFT)
+        refresh_spin.bind("<Return>", self._notify_change)
+        refresh_spin.bind("<FocusOut>", self._notify_change)
+
+        # 로그인 팝업 및 수동 새로고침 버튼
+        ttk.Label(self._web_panel, text="로그인/제어:").grid(
+            row=2, column=0, sticky="w", pady=(0, 8)
+        )
+        web_btn_row = ttk.Frame(self._web_panel)
+        web_btn_row.grid(row=2, column=1, columnspan=3, sticky="w", pady=(0, 8))
+
+        ttk.Button(
+            web_btn_row,
+            text="노트북에서 열기 (로그인/조작)",
+            command=self._on_open_web_login_clicked,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Button(
+            web_btn_row,
+            text="지금 새로고침",
+            command=self._on_reload_web_clicked,
+        ).pack(side=tk.LEFT)
+
+        ttk.Label(
+            self._web_panel,
+            text="※ 노트북에 별도 브라우저 창 없이 슬롯 크기에 맞춰 직접 표시되며, 로그인 쿠키가 저장·공유됩니다.",
+            foreground="#555555",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+
         self._update_custom_entry_state()
         self._update_crop_spinbox_range()
+        self._update_source_panel_visibility()
 
     def _notify_change(self, _event: object = None) -> None:
         """출력 중일 때 값 변경을 디스플레이에 즉시 반영하기 위한 콜백 호출."""
@@ -196,6 +325,32 @@ class SlotControlTab(ttk.Frame):
         """선택한 원본 창을 현재 분할 슬롯의 가로:세로 비율에 맞게 리사이즈 요청합니다."""
         if self._on_fit_window is not None:
             self._on_fit_window(self)
+
+    def _on_source_type_changed(self) -> None:
+        """소스 유형(외부 창 <-> 웹 URL) 전환 시 전용 패널을 교체하고 즉시 반영합니다."""
+        self._update_source_panel_visibility()
+        self._notify_change()
+
+    def _update_source_panel_visibility(self) -> None:
+        """선택된 소스 유형에 해당하는 설정 패널만 표시합니다."""
+        if self.source_type_var.get() == SOURCE_TYPE_WEB:
+            self._window_panel.grid_remove()
+            self._web_panel.grid()
+        else:
+            self._web_panel.grid_remove()
+            self._window_panel.grid()
+
+    def _on_open_web_login_clicked(self) -> None:
+        if self._on_open_web_login is not None:
+            self._on_open_web_login(self)
+
+    def _on_reload_web_clicked(self) -> None:
+        if self._on_reload_web is not None:
+            self._on_reload_web(self)
+
+    def set_web_url(self, url: str) -> None:
+        """웹 URL 입력칸 값을 갱신합니다."""
+        self.web_url_var.set(normalize_web_url(url))
 
     def _on_aspect_changed(self, _event: object = None) -> None:
         self._update_custom_entry_state()
@@ -253,6 +408,9 @@ class SlotControlTab(ttk.Frame):
 
     def get_slot_config(self) -> SlotConfig:
         """현재 UI 입력값을 검증·파싱하여 SlotConfig 객체로 반환합니다."""
+        zoom_pct = self._parse_positive_float(self.web_zoom_pct_var.get(), 100.0)
+        zoom_factor = max(0.25, min(4.0, zoom_pct / 100.0))
+        refresh_sec = int(self._parse_non_negative_float(self.web_refresh_sec_var.get(), 0.0))
         return SlotConfig(
             aspect_preset=self.aspect_var.get(),
             custom_ratio_w=self._parse_positive_float(self.custom_w_var.get(), 16.0),
@@ -263,6 +421,10 @@ class SlotControlTab(ttk.Frame):
             crop_bottom=self._parse_non_negative_float(self.crop_bottom_var.get(), 0.0),
             crop_left=self._parse_non_negative_float(self.crop_left_var.get(), 0.0),
             crop_right=self._parse_non_negative_float(self.crop_right_var.get(), 0.0),
+            source_type=self.source_type_var.get(),
+            web_url=normalize_web_url(self.web_url_var.get()),
+            web_zoom=zoom_factor,
+            web_refresh_sec=refresh_sec,
         )
 
     @staticmethod
@@ -292,6 +454,7 @@ class SplitScreenControllerApp:
         self._displays: list[DisplayInfo] = []
         self._windows: list[WindowInfo] = []
         self._slot_tabs: list[SlotControlTab] = []
+        self._login_popups: list[WebLoginPopup] = []
 
         self._viewer = SignageViewer(
             parent=self.root,
@@ -470,6 +633,8 @@ class SplitScreenControllerApp:
                 self.notebook,
                 on_change=self._live_update_if_running,
                 on_fit_window=self._fit_source_window_to_slot,
+                on_open_web_login=self._open_web_login_popup,
+                on_reload_web=self._reload_web_slot,
             )
             tab.set_windows(self._windows)
             self._slot_tabs.append(tab)
@@ -495,6 +660,51 @@ class SplitScreenControllerApp:
         """디스플레이 뷰어가 이미 실행 중이면 변경된 설정(크롭/비율/레이아웃 등)을 즉시 반영합니다."""
         if self._viewer.is_running:
             self.apply_output(silent_if_empty=True)
+
+    def _open_web_login_popup(self, tab: SlotControlTab) -> None:
+        """노트북 화면에 공유 프로필 기반 WebView2 로그인/조작 팝업을 엽니다."""
+        if not is_webview2_available():
+            messagebox.showerror(
+                "WebView2 런타임 없음",
+                "Microsoft Edge WebView2 런타임이 설치되어 있지 않아 내장 브라우저를 열 수 없습니다.",
+            )
+            return
+
+        initial_url = normalize_web_url(tab.web_url_var.get()) or "https://www.google.com"
+        popup_holder: list[WebLoginPopup] = []
+
+        def _on_apply(url: str) -> None:
+            tab.set_web_url(url)
+            self._live_update_if_running()
+
+        def _on_closed() -> None:
+            if popup_holder and popup_holder[0] in self._login_popups:
+                self._login_popups.remove(popup_holder[0])
+            # 로그인 팝업 종료 시 외부 디스플레이의 웹 슬롯들을 자동 새로고침하여 쿠키 반영
+            if self._viewer.is_running:
+                self._viewer.reload_all_web_slots()
+                self._set_status("로그인 팝업 종료 — 외부 디스플레이 웹 슬롯을 새로고침했습니다.")
+
+        popup = WebLoginPopup(
+            parent=self.root,
+            initial_url=initial_url,
+            on_apply_url=_on_apply,
+            on_closed=_on_closed,
+        )
+        popup_holder.append(popup)
+        self._login_popups.append(popup)
+
+    def _reload_web_slot(self, tab: SlotControlTab) -> None:
+        """선택된 탭에 대응하는 외부 디스플레이 웹 슬롯을 즉시 새로고침합니다."""
+        if not self._viewer.is_running:
+            messagebox.showinfo("출력 중 아님", "먼저 디스플레이 출력을 시작해 주세요.")
+            return
+        try:
+            idx = self._slot_tabs.index(tab)
+        except ValueError:
+            return
+        self._viewer.reload_web_slot(idx)
+        self._set_status(f"슬롯 {idx + 1} 웹 페이지를 새로고침했습니다.")
 
     def _fit_source_window_to_slot(self, tab: SlotControlTab) -> None:
         """원본 창의 가로:세로 비율을 현재 디스플레이·레이아웃 슬롯 비율에 맞게 리사이즈합니다."""
@@ -639,11 +849,16 @@ class SplitScreenControllerApp:
                 )
             )
 
-        if not any(b.hwnd is not None for b in bindings):
+        has_any_source = any(
+            (b.config.source_type == SOURCE_TYPE_WEB and bool(b.config.web_url.strip()))
+            or (b.config.source_type != SOURCE_TYPE_WEB and b.hwnd is not None)
+            for b in bindings
+        )
+        if not has_any_source:
             if not silent_if_empty:
                 messagebox.showinfo(
-                    "창 미선택",
-                    "최소 1개 이상의 분할 탭에서 외부 프로그램 창을 선택해 주세요.",
+                    "출력 대상 없음",
+                    "최소 1개 이상의 분할 탭에서 외부 프로그램 창을 선택하거나 웹 URL을 입력해 주세요.",
                 )
             return
 
@@ -678,8 +893,11 @@ class SplitScreenControllerApp:
         self.status_var.set(message)
 
     def _on_app_close(self) -> None:
-        """컨트롤러 종료 시 디스플레이 뷰어, DWM 리소스, 절전 설정을 확실히 정리합니다."""
+        """컨트롤러 종료 시 디스플레이 뷰어, WebView2 팝업, DWM 리소스, 절전 설정을 확실히 정리합니다."""
         try:
+            for popup in list(self._login_popups):
+                popup.close()
+            self._login_popups.clear()
             self._viewer.stop()
         finally:
             restore_system_sleep()

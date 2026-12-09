@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import time
 import tkinter as tk
 from typing import Callable
 
@@ -19,12 +20,14 @@ from .layout import (
     GridLayoutConfig,
     PRESET_COVER,
     Rect,
+    SOURCE_TYPE_WEB,
     SlotConfig,
     compute_cover_source_rect,
     compute_destination_rect,
     compute_grid_slots,
     compute_source_crop_rect,
 )
+from .webview import WebView2Host, normalize_web_url
 from .windows import (
     get_top_level_hwnd,
     get_window_dpi_scale,
@@ -75,11 +78,24 @@ class DWM_THUMBNAIL_PROPERTIES(ctypes.Structure):
 
 @dataclass(frozen=True)
 class SlotBinding:
-    """단일 슬롯에 바인딩할 대상 창 핸들, 표시 이름, 독립 비율/크롭 설정."""
+    """단일 슬롯에 바인딩할 대상 창 핸들, 표시 이름, 독립 비율/크롭/웹 설정."""
 
     name: str
     hwnd: int | None
     config: SlotConfig
+
+
+@dataclass
+class _WebSlotEntry:
+    """단일 슬롯에 임베딩된 내장 WebView2 프레임과 호스트 상태."""
+
+    frame: tk.Frame
+    host: WebView2Host
+    url: str
+    zoom: float
+    rect: Rect
+    last_refresh_ts: float
+    error: str | None = None
 
 
 def _setup_dwm_functions() -> ctypes.WinDLL:
@@ -178,6 +194,8 @@ class SignageViewer:
 
         # 등록된 DWM 썸네일 핸들 (slot_index -> (source_hwnd, HTHUMBNAIL))
         self._thumbnails: dict[int, tuple[int, HTHUMBNAIL]] = {}
+        # 임베딩된 내장 WebView2 슬롯 (slot_index -> _WebSlotEntry)
+        self._web_slots: dict[int, _WebSlotEntry] = {}
 
     @property
     def is_running(self) -> bool:
@@ -242,6 +260,7 @@ class SignageViewer:
                 self._refresh_job = None
 
             self._unregister_all_thumbnails()
+            self._destroy_all_web_slots()
 
             if self._window is not None:
                 try:
@@ -329,17 +348,53 @@ class SignageViewer:
         for idx in list(self._thumbnails.keys()):
             self._unregister_slot(idx)
 
+    def _destroy_web_slot(self, slot_idx: int) -> None:
+        """특정 인덱스의 내장 WebView2 컨트롤러와 자식 프레임을 정리합니다."""
+        entry = self._web_slots.pop(slot_idx, None)
+        if entry is None:
+            return
+        try:
+            entry.host.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if entry.frame.winfo_exists():
+                entry.frame.destroy()
+        except tk.TclError:
+            pass
+
+    def _destroy_all_web_slots(self) -> None:
+        """등록된 모든 내장 WebView2 슬롯을 정리합니다."""
+        for idx in list(self._web_slots.keys()):
+            self._destroy_web_slot(idx)
+
+    def reload_web_slot(self, slot_idx: int) -> None:
+        """지정한 인덱스의 웹 슬롯을 즉시 새로고침합니다."""
+        entry = self._web_slots.get(slot_idx)
+        if entry is not None:
+            entry.host.reload()
+            entry.last_refresh_ts = time.monotonic()
+
+    def reload_all_web_slots(self) -> None:
+        """현재 활성화된 모든 웹 슬롯을 즉시 새로고침합니다 (로그인 후 세션 반영용)."""
+        now = time.monotonic()
+        for entry in self._web_slots.values():
+            entry.host.reload()
+            entry.last_refresh_ts = now
+
     def _sync_thumbnails(self) -> None:
-        """현재 레이아웃의 모든 슬롯에 대해 DWM 썸네일을 등록·갱신합니다."""
+        """현재 레이아웃의 모든 슬롯에 대해 DWM 썸네일 및 내장 WebView2를 동기화합니다."""
         if not self.is_running or self._layout_config is None or not self._dest_hwnd:
             return
 
         slot_rects, _ = compute_grid_slots(self._layout_config)
         slot_count = len(slot_rects)
 
-        # 레이아웃 축소로 사라진 슬롯 인덱스의 썸네일 정리
+        # 레이아웃 축소로 사라진 슬롯 인덱스의 DWM 썸네일 및 웹 슬롯 정리
         for stale_idx in [idx for idx in self._thumbnails if idx >= slot_count]:
             self._unregister_slot(stale_idx)
+        for stale_idx in [idx for idx in self._web_slots if idx >= slot_count]:
+            self._destroy_web_slot(stale_idx)
 
         warnings: list[str] = []
         for idx, slot_rect in enumerate(slot_rects):
@@ -348,12 +403,22 @@ class SignageViewer:
                 if idx < len(self._slot_bindings)
                 else SlotBinding(name=f"화면 {idx + 1}", hwnd=None, config=SlotConfig())
             )
-            self._update_single_slot(
-                slot_idx=idx,
-                binding=binding,
-                slot_rect=slot_rect,
-                warnings=warnings,
-            )
+            if binding.config.source_type == SOURCE_TYPE_WEB:
+                self._unregister_slot(idx)
+                self._update_single_web_slot(
+                    slot_idx=idx,
+                    binding=binding,
+                    slot_rect=slot_rect,
+                    warnings=warnings,
+                )
+            else:
+                self._destroy_web_slot(idx)
+                self._update_single_slot(
+                    slot_idx=idx,
+                    binding=binding,
+                    slot_rect=slot_rect,
+                    warnings=warnings,
+                )
 
         if self._on_status is not None:
             if warnings:
@@ -367,8 +432,96 @@ class SignageViewer:
                 )
                 grid_text = f"{self._layout_config.rows}x{self._layout_config.cols}"
                 self._on_status(
-                    f"출력 중 [{grid_text}]: {disp_text}  (종료: 중지 버튼 또는 사이니지 ESC)"
+                    f"출력 중 [{grid_text}]: {disp_text}  (종료: 중지 버튼 또는 디스플레이 ESC)"
                 )
+
+    def _update_single_web_slot(
+        self,
+        slot_idx: int,
+        binding: SlotBinding,
+        slot_rect: Rect,
+        warnings: list[str],
+    ) -> None:
+        """단일 슬롯에 내장 Edge WebView2를 배치하고 URL·배율·자동 새로고침을 갱신합니다."""
+        if self._window is None:
+            return
+
+        url = normalize_web_url(binding.config.web_url)
+        zoom = max(0.25, min(4.0, float(binding.config.web_zoom)))
+        refresh_sec = max(0, int(binding.config.web_refresh_sec))
+
+        if not url:
+            self._destroy_web_slot(slot_idx)
+            return
+
+        entry = self._web_slots.get(slot_idx)
+        if entry is None or not entry.frame.winfo_exists():
+            self._destroy_web_slot(slot_idx)
+            frame = tk.Frame(
+                self._window,
+                bg="black",
+                highlightthickness=0,
+                bd=0,
+            )
+            frame.place(
+                x=slot_rect.left,
+                y=slot_rect.top,
+                width=max(1, slot_rect.width),
+                height=max(1, slot_rect.height),
+            )
+            self._window.update_idletasks()
+
+            def _on_web_err(msg: str, idx: int = slot_idx) -> None:
+                slot_entry = self._web_slots.get(idx)
+                if slot_entry is not None:
+                    slot_entry.error = msg
+
+            host = WebView2Host(
+                parent_hwnd=frame.winfo_id(),
+                width=max(1, slot_rect.width),
+                height=max(1, slot_rect.height),
+                initial_url=url,
+                zoom_factor=zoom,
+                on_error=_on_web_err,
+            )
+            entry = _WebSlotEntry(
+                frame=frame,
+                host=host,
+                url=url,
+                zoom=zoom,
+                rect=slot_rect,
+                last_refresh_ts=time.monotonic(),
+            )
+            self._web_slots[slot_idx] = entry
+        else:
+            # 슬롯 좌표나 크기가 바뀌었을 때만 프레임 및 WebView2 Bounds 갱신
+            if entry.rect != slot_rect:
+                entry.frame.place(
+                    x=slot_rect.left,
+                    y=slot_rect.top,
+                    width=max(1, slot_rect.width),
+                    height=max(1, slot_rect.height),
+                )
+                entry.host.set_bounds(max(1, slot_rect.width), max(1, slot_rect.height))
+                entry.host.notify_parent_position_changed()
+                entry.rect = slot_rect
+
+            if entry.url != url:
+                entry.url = url
+                entry.error = None
+                entry.host.navigate(url)
+                entry.last_refresh_ts = time.monotonic()
+
+            if abs(entry.zoom - zoom) > 1e-4:
+                entry.zoom = zoom
+                entry.host.set_zoom_factor(zoom)
+
+            if refresh_sec > 0 and (time.monotonic() - entry.last_refresh_ts) >= refresh_sec:
+                entry.host.reload()
+                entry.last_refresh_ts = time.monotonic()
+
+        if entry.error:
+            warnings.append(f"[{binding.name}] {entry.error}")
 
     def _update_single_slot(
         self,
