@@ -24,6 +24,7 @@ from split_screen.layout import (
     compute_split_slots,
 )
 from split_screen.viewer import DWM_THUMBNAIL_PROPERTIES
+from split_screen.webview import normalize_web_url
 from split_screen.windows import prevent_system_sleep, restore_system_sleep
 
 
@@ -199,6 +200,15 @@ class TestSplitLayout(unittest.TestCase):
             self.assertTrue(restore_system_sleep())
         finally:
             restore_system_sleep()
+
+    def test_normalize_web_url(self) -> None:
+        """사용자 입력 URL의 스킴 자동 보정(http/https/빈 문자열)을 검증합니다."""
+        self.assertEqual(normalize_web_url(""), "")
+        self.assertEqual(normalize_web_url("  "), "")
+        self.assertEqual(normalize_web_url("example.com/dash"), "https://example.com/dash")
+        self.assertEqual(normalize_web_url("https://grafana.local"), "https://grafana.local")
+        self.assertEqual(normalize_web_url("localhost:3000"), "http://localhost:3000")
+        self.assertEqual(normalize_web_url("192.168.0.10:8080"), "http://192.168.0.10:8080")
 
 
 if __name__ == "__main__":
