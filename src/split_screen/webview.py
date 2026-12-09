@@ -237,6 +237,43 @@ def normalize_web_url(raw_url: str) -> str:
     return f"https://{url}"
 
 
+def parse_video_hash(url: str) -> tuple[str, int]:
+    """로컬 동영상 플레이어 URL 해시에서 (방향, 세로형 종료 카운트)를 파싱합니다.
+
+    지원 형식:
+    - 신형: '#o=landscape&e=2', '#o=portrait&e=1', '#o=pending&e=1'
+    - 구형 하위 호환: '#landscape', '#portrait'
+
+    반환값:
+        (orientation, ended_count)
+        - orientation: 'landscape', 'portrait', 또는 ''
+        - ended_count: 분할 화면 표시 영상(세로형/일반)이 종료된 누적 횟수
+    """
+    if "#" not in url:
+        return "", 0
+    frag = url.rsplit("#", 1)[1].strip()
+    if not frag:
+        return "", 0
+    if frag in ("landscape", "portrait"):
+        return frag, 0
+
+    orientation = ""
+    ended_count = 0
+    for part in frag.split("&"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k == "o":
+            if v in ("landscape", "portrait"):
+                orientation = v
+        elif k == "e":
+            try:
+                ended_count = max(0, int(v))
+            except ValueError:
+                ended_count = 0
+    return orientation, ended_count
+
+
 def build_local_video_player_url(
     video_paths: str | Sequence[str],
     loop: bool = True,
@@ -274,9 +311,9 @@ def build_local_video_player_url(
     video_uris = [p.as_uri() for p in resolved_paths]
 
     # 설정 조합별 해시 파일명으로 캐시 충돌 방지 및 목록/옵션 변경 시 즉시 리로드 유도
-    # 템플릿 버전(v4)을 해시에 포함해 다음 동영상 제어 함수 추가 시 기존 캐시와 자동 분리
+    # 템플릿 버전(v5)을 해시에 포함해 자리교체 종료 카운트/가로형 예외 처리와 자동 분리
     key = (
-        "v4|"
+        "v5|"
         + "|".join(str(p) for p in resolved_paths)
         + f"|{int(loop)}|{int(muted)}|{object_fit}"
     )
@@ -291,8 +328,7 @@ def build_local_video_player_url(
 
     player_dir.mkdir(parents=True, exist_ok=True)
 
-    # 단일 파일 + 반복 재생 시 HTML loop 속성까지 함께 사용해 끊김 최소화
-    single_loop_attr = " loop" if (loop and len(video_uris) == 1) else ""
+    # 단일 파일 반복 시에도 ended 이벤트를 정확히 받기 위해 HTML loop 속성 대신 JS ended 핸들러 사용
     muted_attr = " muted" if muted else ""
     playlist_json = json.dumps(video_uris, ensure_ascii=False)
     loop_js = "true" if loop else "false"
@@ -323,7 +359,7 @@ def build_local_video_player_url(
 </style>
 </head>
 <body>
-  <video id="v" preload="auto" autoplay playsinline{single_loop_attr}{muted_attr}></video>
+  <video id="v" preload="auto" autoplay playsinline{muted_attr}></video>
   <script>
     const playlist = {playlist_json};
     const loopAll = {loop_js};
@@ -335,6 +371,8 @@ def build_local_video_player_url(
     let lastObservedTime = -1;
     let frozenSeconds = 0;
     let recovering = false;
+    let currentOrientation = 'pending';
+    let swapEndedCount = 0;
 
     const clearStallTimer = () => {{
       if (stallTimer !== null) {{
@@ -343,10 +381,9 @@ def build_local_video_player_url(
       }}
     }};
 
-    const reportOrientation = () => {{
-      if (!autoFullscreen || !v.videoWidth || !v.videoHeight) return;
-      // 가로형(width > height)은 전체화면 확장 신호(#landscape), 세로/정방형은 슬롯 원본 비율(#portrait)
-      const tag = (v.videoWidth > v.videoHeight) ? '#landscape' : '#portrait';
+    const syncHashState = () => {{
+      const oVal = autoFullscreen ? currentOrientation : 'portrait';
+      const tag = `#o=${{oVal}}&e=${{swapEndedCount}}`;
       if (window.location.hash !== tag) {{
         try {{
           window.history.replaceState(null, '', tag);
@@ -354,6 +391,13 @@ def build_local_video_player_url(
           window.location.hash = tag;
         }}
       }}
+    }};
+
+    const reportOrientation = () => {{
+      if (!v.videoWidth || !v.videoHeight) return;
+      // 가로형(width > height)은 전체화면 확장 신호(landscape), 세로/정방형은 슬롯 원본 비율(portrait)
+      currentOrientation = (v.videoWidth > v.videoHeight) ? 'landscape' : 'portrait';
+      syncHashState();
     }};
 
     const tryPlay = () => {{
@@ -402,6 +446,9 @@ def build_local_video_player_url(
       lastObservedTime = -1;
       frozenSeconds = 0;
       recovering = false;
+      // 다음 영상 로딩 전 이전 영상의 landscape 해시 잔상을 제거해 전환 깜빡임 방지
+      currentOrientation = 'pending';
+      syncHashState();
       currentIdx = idx;
       v.src = playlist[currentIdx];
       v.load();
@@ -466,6 +513,13 @@ def build_local_video_player_url(
     v.addEventListener('ended', () => {{
       clearStallTimer();
       frozenSeconds = 0;
+      // 가로형 전체화면 영상 종료 시에는 자리 교체를 건너뛰고,
+      // 분할 화면에 표시되는 세로형(또는 일반 모드) 영상 종료 시에만 카운트 증가
+      const wasLandscapeFullscreen = autoFullscreen && (currentOrientation === 'landscape');
+      if (!wasLandscapeFullscreen) {{
+        swapEndedCount += 1;
+        syncHashState();
+      }}
       if (playlist.length <= 1) {{
         if (loopAll) {{
           v.currentTime = 0;

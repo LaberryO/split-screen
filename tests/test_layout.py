@@ -28,7 +28,11 @@ from split_screen.layout import (
     compute_split_slots,
 )
 from split_screen.viewer import DWM_THUMBNAIL_PROPERTIES
-from split_screen.webview import build_local_video_player_url, normalize_web_url
+from split_screen.webview import (
+    build_local_video_player_url,
+    normalize_web_url,
+    parse_video_hash,
+)
 from split_screen.windows import prevent_system_sleep, restore_system_sleep
 
 
@@ -280,8 +284,8 @@ class TestSplitLayout(unittest.TestCase):
                     if f.resolve().as_uri() == uri_auto
                 )
                 self.assertIn("const autoFullscreen = true;", auto_html)
-                self.assertIn("#landscape", auto_html)
-                self.assertIn("#portrait", auto_html)
+                self.assertIn("wasLandscapeFullscreen", auto_html)
+                self.assertIn("swapEndedCount", auto_html)
                 self.assertIn("object-fit: contain;", auto_html)
                 self.assertIn("visibilitychange", auto_html)
                 self.assertIn("scheduleStallRecovery", auto_html)
@@ -304,6 +308,15 @@ class TestSplitLayout(unittest.TestCase):
                 )
                 self.assertEqual(uri_auto_again, uri_auto)
                 self.assertEqual(auto_file.stat().st_mtime_ns, mtime_before)
+
+    def test_parse_video_hash(self) -> None:
+        """동영상 플레이어 URL 해시(방향 및 종료 카운트) 파싱을 검증합니다."""
+        self.assertEqual(parse_video_hash("file:///a.html"), ("", 0))
+        self.assertEqual(parse_video_hash("file:///a.html#landscape"), ("landscape", 0))
+        self.assertEqual(parse_video_hash("file:///a.html#portrait"), ("portrait", 0))
+        self.assertEqual(parse_video_hash("file:///a.html#o=landscape&e=3"), ("landscape", 3))
+        self.assertEqual(parse_video_hash("file:///a.html#o=portrait&e=5"), ("portrait", 5))
+        self.assertEqual(parse_video_hash("file:///a.html#o=pending&e=2"), ("", 2))
 
 
 if __name__ == "__main__":

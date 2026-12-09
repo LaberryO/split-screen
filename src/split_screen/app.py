@@ -707,6 +707,8 @@ class SplitScreenControllerApp:
         self.topmost_var = tk.BooleanVar(value=True)
         # 기본값은 False로 두어 필요한 경우에만 사용자가 체크해 SetThreadExecutionState를 적용
         self.prevent_sleep_var = tk.BooleanVar(value=False)
+        # [추가기능 1] 동영상 1편 종료 시 왼쪽 화면(슬롯 1)과 자리 교체 (기본 해제)
+        self.swap_on_video_end_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="대기 중 (노트북에서 설정 후 출력을 시작하세요)")
 
         self._build_ui()
@@ -849,6 +851,16 @@ class SplitScreenControllerApp:
             opt_frame,
             text="출력 중 절전/화면 꺼짐 방지 (종료 시 자동 원복)",
             variable=self.prevent_sleep_var,
+            command=self._live_update_if_running,
+        ).pack(side=tk.LEFT)
+
+        # 추가 기능 옵션 행
+        extra_opt_frame = ttk.Frame(container)
+        extra_opt_frame.pack(fill=tk.X, pady=(0, 10))
+        ttk.Checkbutton(
+            extra_opt_frame,
+            text="[추가기능 1] 동영상 1편 종료 시 왼쪽 화면과 자리 교체 (가로형 전체화면은 제외)",
+            variable=self.swap_on_video_end_var,
             command=self._live_update_if_running,
         ).pack(side=tk.LEFT)
 
@@ -1238,6 +1250,7 @@ class SplitScreenControllerApp:
             divider_color=divider_color,
             topmost=bool(self.topmost_var.get()),
             prevent_sleep=bool(self.prevent_sleep_var.get()),
+            swap_on_video_end=bool(self.swap_on_video_end_var.get()),
         )
         self.stop_btn.configure(state="normal")
 

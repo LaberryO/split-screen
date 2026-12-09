@@ -30,7 +30,12 @@ from .layout import (
     compute_grid_slots,
     compute_source_crop_rect,
 )
-from .webview import WebView2Host, build_local_video_player_url, normalize_web_url
+from .webview import (
+    WebView2Host,
+    build_local_video_player_url,
+    normalize_web_url,
+    parse_video_hash,
+)
 from .windows import (
     get_top_level_hwnd,
     get_window_dpi_scale,
@@ -203,6 +208,10 @@ class SignageViewer:
         self._thumbnails: dict[int, tuple[int, HTHUMBNAIL]] = {}
         # 임베딩된 내장 WebView2 슬롯 (slot_index -> _WebSlotEntry)
         self._web_slots: dict[int, _WebSlotEntry] = {}
+        # [추가기능 1] 동영상 1편 종료 시 왼쪽(슬롯 0) 화면과 자리 교체 상태
+        self._swap_on_video_end: bool = False
+        self._slot_swap_toggled: bool = False
+        self._video_ended_counts: dict[int, int] = {}
 
     @property
     def is_running(self) -> bool:
@@ -219,11 +228,15 @@ class SignageViewer:
         divider_color: str = "#404040",
         topmost: bool = True,
         prevent_sleep: bool = True,
+        swap_on_video_end: bool = False,
     ) -> None:
         """사이니지 뷰어를 시작하거나, 이미 실행 중이면 설정을 실시간으로 갱신합니다."""
         self._display = display
         self._slot_bindings = list(slots)
         self._divider_color = divider_color
+        self._swap_on_video_end = bool(swap_on_video_end)
+        if not self._swap_on_video_end:
+            self._slot_swap_toggled = False
         self._layout_config = GridLayoutConfig(
             canvas_width=display.width,
             canvas_height=display.height,
@@ -268,6 +281,8 @@ class SignageViewer:
 
             self._unregister_all_thumbnails()
             self._destroy_all_web_slots()
+            self._slot_swap_toggled = False
+            self._video_ended_counts.clear()
 
             if self._window is not None:
                 try:
@@ -398,22 +413,58 @@ class SignageViewer:
             entry.host.reload()
             entry.last_refresh_ts = now
 
-    def _detect_fullscreen_video_slot(self, slot_count: int) -> int | None:
-        """'자동 (세로:원본 / 가로:전체화면)' 모드에서 현재 가로형(#landscape)을 재생 중인 슬롯을 찾습니다."""
+    def _poll_video_states(self, slot_count: int) -> tuple[int | None, int | None]:
+        """로컬 동영상 슬롯의 URL 해시를 조회해 (가로형 전체화면 슬롯, 자리교체 대상 슬롯)을 판별합니다.
+
+        가로형 예외 처리:
+        - 가로형 전체화면 영상이 끝났을 때는 JS에서 e 카운트를 올리지 않으므로,
+          세로형(또는 일반 분할) 영상이 종료되었을 때만 자리 교체가 토글됩니다.
+        """
+        fullscreen_slot_idx: int | None = None
+        swap_partner_idx: int | None = None
+
+        # 레이아웃 축소로 사라진 슬롯의 카운트 기록 정리
+        for stale in [k for k in self._video_ended_counts if k >= slot_count]:
+            self._video_ended_counts.pop(stale, None)
+
         for idx in range(slot_count):
             if idx >= len(self._slot_bindings):
                 continue
             cfg = self._slot_bindings[idx].config
+            if cfg.source_type != SOURCE_TYPE_VIDEO:
+                self._video_ended_counts.pop(idx, None)
+                continue
+
+            # 슬롯 0(맨 왼쪽)과 자리를 맞바꿀 파트너 슬롯 결정
+            # (동영상이 오른쪽(idx > 0)에 있으면 그 슬롯, 슬롯 0에 있으면 1번 슬롯과 교체)
+            if swap_partner_idx is None and slot_count >= 2:
+                swap_partner_idx = idx if idx > 0 else 1
+
+            entry = self._web_slots.get(idx)
+            if entry is None or not entry.host.is_ready:
+                continue
+
+            orientation, ended_count = parse_video_hash(entry.host.get_source_url())
+
             if (
-                cfg.source_type == SOURCE_TYPE_VIDEO
+                fullscreen_slot_idx is None
                 and cfg.video_fit == VIDEO_FIT_AUTO_FULLSCREEN
+                and orientation == "landscape"
             ):
-                entry = self._web_slots.get(idx)
-                if entry is not None and entry.host.is_ready:
-                    src_url = entry.host.get_source_url()
-                    if src_url.endswith("#landscape"):
-                        return idx
-        return None
+                fullscreen_slot_idx = idx
+
+            prev_count = self._video_ended_counts.get(idx)
+            if prev_count is None:
+                self._video_ended_counts[idx] = ended_count
+            elif ended_count > prev_count:
+                self._video_ended_counts[idx] = ended_count
+                if self._swap_on_video_end:
+                    self._slot_swap_toggled = not self._slot_swap_toggled
+            elif ended_count < prev_count:
+                # 플레이어 리로드/목록 변경으로 카운트가 0으로 초기화된 경우 동기화
+                self._video_ended_counts[idx] = ended_count
+
+        return fullscreen_slot_idx, swap_partner_idx
 
     def _sync_thumbnails(self) -> None:
         """현재 레이아웃의 모든 슬롯에 대해 DWM 썸네일 및 내장 WebView2를 동기화합니다."""
@@ -429,8 +480,22 @@ class SignageViewer:
         for stale_idx in [idx for idx in self._web_slots if idx >= slot_count]:
             self._destroy_web_slot(stale_idx)
 
-        # 가로형 동영상 전체화면 점유 여부 확인
-        fullscreen_slot_idx = self._detect_fullscreen_video_slot(slot_count)
+        # 가로형 전체화면 점유 및 동영상 종료 기반 자리 교체 상태 갱신
+        fullscreen_slot_idx, swap_partner_idx = self._poll_video_states(slot_count)
+
+        effective_rects = list(slot_rects)
+        is_swapped = (
+            self._swap_on_video_end
+            and self._slot_swap_toggled
+            and swap_partner_idx is not None
+            and 0 < swap_partner_idx < slot_count
+        )
+        if is_swapped and swap_partner_idx is not None:
+            effective_rects[0], effective_rects[swap_partner_idx] = (
+                effective_rects[swap_partner_idx],
+                effective_rects[0],
+            )
+
         full_canvas_rect = Rect(
             left=0,
             top=0,
@@ -439,7 +504,7 @@ class SignageViewer:
         )
 
         warnings: list[str] = []
-        for idx, slot_rect in enumerate(slot_rects):
+        for idx, slot_rect in enumerate(effective_rects):
             binding = (
                 self._slot_bindings[idx]
                 if idx < len(self._slot_bindings)
@@ -449,11 +514,13 @@ class SignageViewer:
                 self._unregister_slot(idx)
                 is_fs_owner = fullscreen_slot_idx == idx
                 is_hidden = fullscreen_slot_idx is not None and not is_fs_owner
-                effective_rect = full_canvas_rect if is_fs_owner else slot_rect
+                # 가로형 전체화면 시 최우선으로 전체화면을 점유하고, 숨겨진 슬롯도
+                # 스왑된 최신 좌표로 먼저 맞춰두어 세로형 복귀 시 위치 튐을 방지
+                target_rect = full_canvas_rect if is_fs_owner else slot_rect
                 self._update_single_web_slot(
                     slot_idx=idx,
                     binding=binding,
-                    slot_rect=effective_rect,
+                    slot_rect=target_rect,
                     warnings=warnings,
                     visible=not is_hidden,
                     raise_top=is_fs_owner,
@@ -479,13 +546,14 @@ class SignageViewer:
                     else ""
                 )
                 grid_text = f"{self._layout_config.rows}x{self._layout_config.cols}"
-                fs_suffix = (
-                    f" [슬롯 {fullscreen_slot_idx + 1} 가로형 전체화면]"
-                    if fullscreen_slot_idx is not None
-                    else ""
-                )
+                badges: list[str] = []
+                if fullscreen_slot_idx is not None:
+                    badges.append(f"슬롯 {fullscreen_slot_idx + 1} 가로형 전체화면")
+                if is_swapped:
+                    badges.append("좌/우 자리교체됨")
+                badge_suffix = f" [{' | '.join(badges)}]" if badges else ""
                 self._on_status(
-                    f"출력 중 [{grid_text}]{fs_suffix}: {disp_text}  (종료: 중지 버튼 또는 디스플레이 ESC)"
+                    f"출력 중 [{grid_text}]{badge_suffix}: {disp_text}  (종료: 중지 버튼 또는 디스플레이 ESC)"
                 )
 
     def _update_single_web_slot(
