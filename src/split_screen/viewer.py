@@ -98,7 +98,9 @@ class _WebSlotEntry:
     zoom: float
     rect: Rect
     last_refresh_ts: float
+    profile_name: str = "web"
     visible: bool = True
+    is_raised: bool = False
     video_key: tuple[object, ...] | None = None
     error: str | None = None
 
@@ -492,6 +494,7 @@ class SignageViewer:
 
         existing_entry = self._web_slots.get(slot_idx)
         video_key: tuple[object, ...] | None = None
+        profile_name = "video" if binding.config.source_type == SOURCE_TYPE_VIDEO else "web"
 
         if binding.config.source_type == SOURCE_TYPE_VIDEO:
             raw_paths = (
@@ -539,7 +542,11 @@ class SignageViewer:
             return
 
         entry = existing_entry
-        if entry is None or not entry.frame.winfo_exists():
+        if (
+            entry is None
+            or not entry.frame.winfo_exists()
+            or entry.profile_name != profile_name
+        ):
             self._destroy_web_slot(slot_idx)
             frame = tk.Frame(
                 self._window,
@@ -566,6 +573,7 @@ class SignageViewer:
                 height=max(1, slot_rect.height),
                 initial_url=url,
                 zoom_factor=zoom,
+                profile_name=profile_name,
                 on_error=_on_web_err,
             )
             entry = _WebSlotEntry(
@@ -575,7 +583,9 @@ class SignageViewer:
                 zoom=zoom,
                 rect=slot_rect,
                 last_refresh_ts=time.monotonic(),
+                profile_name=profile_name,
                 visible=visible,
+                is_raised=raise_top and visible,
                 video_key=video_key,
             )
             if not visible:
@@ -618,10 +628,15 @@ class SignageViewer:
                 entry.host.set_visible(visible)
                 if visible:
                     entry.frame.lift()
+                    entry.is_raised = raise_top
                 else:
                     entry.frame.lower()
-            elif raise_top and visible:
-                entry.frame.lift()
+                    entry.is_raised = False
+            elif visible and entry.is_raised != raise_top:
+                # 전체화면 진입 시 1회만 Z-order 상승 (매 300ms 반복 lift() 방지)
+                if raise_top:
+                    entry.frame.lift()
+                entry.is_raised = raise_top
 
         if entry.error:
             warnings.append(f"[{binding.name}] {entry.error}")

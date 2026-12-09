@@ -48,12 +48,14 @@ _REG_PATHS: tuple[tuple[int, str], ...] = (
     ),
 )
 
-# 프로세스 내 COM 초기화 및 WebView2 환경 싱글톤 캐시
+# 프로세스 내 COM 초기화 및 프로필별 WebView2 환경 싱글톤 캐시
+# - "web": 웹 URL 슬롯 및 로그인 팝업 공유 (쿠키·세션 공유)
+# - "video": 로컬 동영상 슬롯 전용 (웹 애니메이션 GPU 부하로부터 프로세스 격리)
 _com_initialized = False
 _webview2_dll: ctypes.WinDLL | None = None
-_shared_env_ptr: int = 0
-_env_creation_in_progress = False
-_pending_env_callbacks: list[Callable[[int, str | None], None]] = []
+_shared_env_ptrs: dict[str, int] = {}
+_env_creation_in_progress: set[str] = set()
+_pending_env_callbacks: dict[str, list[Callable[[int, str | None], None]]] = {}
 # 비동기 COM 콜백 객체가 GC로 회수되지 않도록 보관
 _active_com_handlers: set[object] = set()
 
@@ -202,13 +204,18 @@ def _ensure_com_sta() -> None:
 # ---------------------------------------------------------------------------
 # URL 정규화 및 공유 프로필 경로 유틸리티
 # ---------------------------------------------------------------------------
-def get_default_user_data_folder() -> Path:
-    """로그인 쿠키와 세션을 공유·영구 저장할 WebView2 프로필 폴더 경로를 반환합니다."""
+def get_default_user_data_folder(profile_name: str = "web") -> Path:
+    """프로필별 WebView2 사용자 데이터 폴더 경로를 반환합니다.
+
+    - 'web'  : 로그인 쿠키와 세션을 공유·영구 저장할 기본 프로필
+    - 'video': 로컬 동영상 전용 격리 프로필 (웹 슬롯과 별도 Chromium 프로세스 실행)
+    """
+    folder_name = "webview2_video_profile" if profile_name == "video" else "webview2_profile"
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
-        folder = Path(local_app_data) / "split-screen" / "webview2_profile"
+        folder = Path(local_app_data) / "split-screen" / folder_name
     else:
-        folder = Path.home() / ".split-screen" / "webview2_profile"
+        folder = Path.home() / ".split-screen" / folder_name
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -267,15 +274,15 @@ def build_local_video_player_url(
     video_uris = [p.as_uri() for p in resolved_paths]
 
     # 설정 조합별 해시 파일명으로 캐시 충돌 방지 및 목록/옵션 변경 시 즉시 리로드 유도
-    # 템플릿 버전(v2)을 해시에 포함해 스크립트 업데이트 시 기존 캐시와 자동 분리
+    # 템플릿 버전(v3)을 해시에 포함해 워치독 스크립트 업데이트 시 기존 캐시와 자동 분리
     key = (
-        "v2|"
+        "v3|"
         + "|".join(str(p) for p in resolved_paths)
         + f"|{int(loop)}|{int(muted)}|{object_fit}"
     )
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
-    player_dir = get_default_user_data_folder().parent / "video_players"
+    player_dir = get_default_user_data_folder("web").parent / "video_players"
     html_path = player_dir / f"player_{digest}.html"
 
     # 이미 동일한 설정의 플레이어 HTML이 존재하면 불필요한 디스크 쓰기를 건너뜀
@@ -316,7 +323,7 @@ def build_local_video_player_url(
 </style>
 </head>
 <body>
-  <video id="v" autoplay playsinline{single_loop_attr}{muted_attr}></video>
+  <video id="v" preload="auto" autoplay playsinline{single_loop_attr}{muted_attr}></video>
   <script>
     const playlist = {playlist_json};
     const loopAll = {loop_js};
@@ -325,6 +332,9 @@ def build_local_video_player_url(
     let currentIdx = 0;
     let consecutiveErrors = 0;
     let stallTimer = null;
+    let lastObservedTime = -1;
+    let frozenSeconds = 0;
+    let recovering = false;
 
     const clearStallTimer = () => {{
       if (stallTimer !== null) {{
@@ -357,6 +367,24 @@ def build_local_video_player_url(
       }}
     }};
 
+    const recoverFromFreeze = () => {{
+      if (recovering || !playlist.length || document.hidden || v.ended) return;
+      recovering = true;
+      frozenSeconds = 0;
+      const resumeAt = (Number.isFinite(v.currentTime) && v.currentTime > 0.2) ? v.currentTime : 0;
+      const onMeta = () => {{
+        v.removeEventListener('loadedmetadata', onMeta);
+        if (resumeAt > 0 && Number.isFinite(v.duration) && resumeAt < v.duration - 0.5) {{
+          try {{ v.currentTime = resumeAt; }} catch (_e) {{}}
+        }}
+        recovering = false;
+        tryPlay();
+      }};
+      v.addEventListener('loadedmetadata', onMeta);
+      v.load();
+      setTimeout(() => {{ recovering = false; }}, 3000);
+    }};
+
     const scheduleStallRecovery = () => {{
       if (stallTimer !== null) return;
       // 2초 이상 버퍼링/정지 상태가 지속되면 재생 재개 시도
@@ -371,6 +399,9 @@ def build_local_video_player_url(
     const playIndex = (idx) => {{
       if (!playlist.length) return;
       clearStallTimer();
+      lastObservedTime = -1;
+      frozenSeconds = 0;
+      recovering = false;
       currentIdx = idx;
       v.src = playlist[currentIdx];
       v.load();
@@ -381,6 +412,7 @@ def build_local_video_player_url(
 
     v.addEventListener('playing', () => {{
       consecutiveErrors = 0;
+      frozenSeconds = 0;
       clearStallTimer();
       reportOrientation();
     }});
@@ -390,9 +422,9 @@ def build_local_video_player_url(
 
     v.addEventListener('pause', () => {{
       // 전체화면 전환이나 포커스 변경 등으로 의도치 않게 일시정지된 경우 자동 복구
-      if (!document.hidden && !v.ended) {{
+      if (!document.hidden && !v.ended && !recovering) {{
         setTimeout(() => {{
-          if (!document.hidden && v.paused && !v.ended) {{
+          if (!document.hidden && v.paused && !v.ended && !recovering) {{
             tryPlay();
           }}
         }}, 250);
@@ -401,13 +433,39 @@ def build_local_video_player_url(
 
     document.addEventListener('visibilitychange', () => {{
       // 숨겨졌다가 다시 표시될 때 자동 재생 재개
-      if (!document.hidden && v.paused && !v.ended) {{
-        tryPlay();
+      if (!document.hidden && !v.ended) {{
+        frozenSeconds = 0;
+        if (v.paused) {{
+          tryPlay();
+        }}
       }}
     }});
 
+    // currentTime 프리즈 워치독: GPU 부하 등으로 디코더가 얼어붙은 상태(3초 무진행) 자동 복구
+    setInterval(() => {{
+      if (document.hidden || v.ended || recovering || !playlist.length) {{
+        frozenSeconds = 0;
+        return;
+      }}
+      if (v.paused) {{
+        tryPlay();
+        return;
+      }}
+      const nowTime = v.currentTime;
+      if (lastObservedTime >= 0 && Math.abs(nowTime - lastObservedTime) < 0.05) {{
+        frozenSeconds += 1;
+        if (frozenSeconds >= 3) {{
+          recoverFromFreeze();
+        }}
+      }} else {{
+        frozenSeconds = 0;
+        lastObservedTime = nowTime;
+      }}
+    }}, 1000);
+
     v.addEventListener('ended', () => {{
       clearStallTimer();
+      frozenSeconds = 0;
       if (playlist.length <= 1) {{
         if (loopAll) {{
           v.currentTime = 0;
@@ -426,6 +484,8 @@ def build_local_video_player_url(
     v.addEventListener('error', () => {{
       // 재생 불가능한 파일이 섞여 있을 때 무한 루프를 막으며 다음 항목으로 스킵
       clearStallTimer();
+      frozenSeconds = 0;
+      recovering = false;
       consecutiveErrors += 1;
       if (playlist.length > 1 && consecutiveErrors < playlist.length) {{
         const nextIdx = (currentIdx + 1) % playlist.length;
@@ -535,46 +595,45 @@ def _load_webview2_dll() -> ctypes.WinDLL:
 
 def _acquire_shared_environment(
     on_ready: Callable[[int, str | None], None],
+    profile_name: str = "web",
 ) -> None:
-    """공유 UserDataFolder 기반의 ICoreWebView2Environment 싱글톤을 비동기로 획득합니다."""
-    global _shared_env_ptr, _env_creation_in_progress
-
+    """프로필별 UserDataFolder 기반의 ICoreWebView2Environment 싱글톤을 비동기로 획득합니다."""
     _ensure_com_sta()
 
-    if _shared_env_ptr:
-        on_ready(_shared_env_ptr, None)
+    existing_ptr = _shared_env_ptrs.get(profile_name, 0)
+    if existing_ptr:
+        on_ready(existing_ptr, None)
         return
 
-    _pending_env_callbacks.append(on_ready)
-    if _env_creation_in_progress:
+    waiters = _pending_env_callbacks.setdefault(profile_name, [])
+    waiters.append(on_ready)
+    if profile_name in _env_creation_in_progress:
         return
 
-    _env_creation_in_progress = True
+    _env_creation_in_progress.add(profile_name)
     try:
         dll = _load_webview2_dll()
-        user_data_dir = str(get_default_user_data_folder())
+        user_data_dir = str(get_default_user_data_folder(profile_name))
     except Exception as exc:  # noqa: BLE001
-        _env_creation_in_progress = False
-        callbacks = _pending_env_callbacks[:]
-        _pending_env_callbacks.clear()
+        _env_creation_in_progress.discard(profile_name)
+        callbacks = _pending_env_callbacks.pop(profile_name, [])
         for cb in callbacks:
             cb(0, str(exc))
         return
 
     def _on_env_created(hr: int, env_ptr: int) -> None:
-        global _shared_env_ptr, _env_creation_in_progress
-        _env_creation_in_progress = False
+        _env_creation_in_progress.discard(profile_name)
         err: str | None = None
         if hr == S_OK and env_ptr:
             _com_addref(env_ptr)
-            _shared_env_ptr = env_ptr
+            _shared_env_ptrs[profile_name] = env_ptr
         else:
             err = f"WebView2 환경 생성 실패 (HRESULT=0x{hr & 0xFFFFFFFF:08X})"
 
-        callbacks = _pending_env_callbacks[:]
-        _pending_env_callbacks.clear()
+        final_ptr = _shared_env_ptrs.get(profile_name, 0)
+        callbacks = _pending_env_callbacks.pop(profile_name, [])
         for cb in callbacks:
-            cb(_shared_env_ptr, err)
+            cb(final_ptr, err)
 
     handler = _AsyncCompletedHandler(_on_env_created)
     hr = dll.CreateWebViewEnvironmentWithOptionsInternal(
@@ -585,11 +644,10 @@ def _acquire_shared_environment(
         handler.ptr,
     )
     if hr != S_OK:
-        _env_creation_in_progress = False
+        _env_creation_in_progress.discard(profile_name)
         _active_com_handlers.discard(handler)
         err_msg = f"WebView2 초기화 호출 실패 (HRESULT=0x{hr & 0xFFFFFFFF:08X})"
-        callbacks = _pending_env_callbacks[:]
-        _pending_env_callbacks.clear()
+        callbacks = _pending_env_callbacks.pop(profile_name, [])
         for cb in callbacks:
             cb(0, err_msg)
 
@@ -623,6 +681,7 @@ class WebView2Host:
         height: int,
         initial_url: str = "",
         zoom_factor: float = 1.0,
+        profile_name: str = "web",
         on_ready: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
@@ -632,6 +691,7 @@ class WebView2Host:
         self._pending_url = normalize_web_url(initial_url)
         self._current_url = ""
         self._zoom_factor = max(0.25, min(4.0, float(zoom_factor)))
+        self._profile_name = profile_name
         self._on_ready = on_ready
         self._on_error = on_error
 
@@ -639,7 +699,10 @@ class WebView2Host:
         self._webview_ptr: int = 0
         self._closed = False
 
-        _acquire_shared_environment(self._on_environment_ready)
+        _acquire_shared_environment(
+            self._on_environment_ready,
+            profile_name=self._profile_name,
+        )
 
     @property
     def is_ready(self) -> bool:
