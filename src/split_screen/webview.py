@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hashlib
+import json
 import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
-from typing import Callable
+from typing import Callable, Sequence
 import winreg
 
 # ---------------------------------------------------------------------------
@@ -226,6 +228,143 @@ def normalize_web_url(raw_url: str) -> str:
     ):
         return f"http://{url}"
     return f"https://{url}"
+
+
+def build_local_video_player_url(
+    video_paths: str | Sequence[str],
+    loop: bool = True,
+    muted: bool = True,
+    object_fit: str = "contain",
+) -> str:
+    """재생바(controls) 없이 로컬 MP4/WebM 단일 파일 또는 재생목록을 자동 재생하는 HTML을 생성합니다.
+
+    설정(재생목록 순서/반복/음소거/맞춤 모드) 조합마다 고유 파일명을 생성하므로,
+    목록이나 옵션 변경 시 WebView2가 즉시 새 플레이어 페이지로 전환되어 실시간 반영됩니다.
+    """
+    if isinstance(video_paths, str):
+        raw_list = [video_paths]
+    else:
+        raw_list = list(video_paths)
+
+    resolved_paths: list[Path] = []
+    for raw in raw_list:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned).expanduser().resolve()
+        if p.is_file():
+            resolved_paths.append(p)
+
+    if not resolved_paths:
+        return ""
+
+    fit_css = object_fit if object_fit in ("contain", "cover", "fill") else "contain"
+    video_uris = [p.as_uri() for p in resolved_paths]
+
+    # 설정 조합별 해시 파일명으로 캐시 충돌 방지 및 목록/옵션 변경 시 즉시 리로드 유도
+    key = "|".join(str(p) for p in resolved_paths) + f"|{int(loop)}|{int(muted)}|{fit_css}"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+    player_dir = get_default_user_data_folder().parent / "video_players"
+    player_dir.mkdir(parents=True, exist_ok=True)
+    html_path = player_dir / f"player_{digest}.html"
+
+    # 단일 파일 + 반복 재생 시 HTML loop 속성까지 함께 사용해 끊김 최소화
+    single_loop_attr = " loop" if (loop and len(video_uris) == 1) else ""
+    muted_attr = " muted" if muted else ""
+    playlist_json = json.dumps(video_uris, ensure_ascii=False)
+    loop_js = "true" if loop else "false"
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {{
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000000;
+    cursor: none;
+  }}
+  video {{
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: {fit_css};
+    background: #000000;
+    pointer-events: none;
+  }}
+</style>
+</head>
+<body>
+  <video id="v" autoplay playsinline{single_loop_attr}{muted_attr}></video>
+  <script>
+    const playlist = {playlist_json};
+    const loopAll = {loop_js};
+    const v = document.getElementById('v');
+    let currentIdx = 0;
+    let consecutiveErrors = 0;
+
+    const tryPlay = () => {{
+      const p = v.play();
+      if (p && typeof p.catch === 'function') {{
+        p.catch(() => {{
+          // 브라우저 정책으로 유음 자동재생이 차단되면 음소거 후 재생 보장
+          v.muted = true;
+          v.play().catch(() => {{}});
+        }});
+      }}
+    }};
+
+    const playIndex = (idx) => {{
+      if (!playlist.length) return;
+      currentIdx = idx;
+      v.src = playlist[currentIdx];
+      v.load();
+      tryPlay();
+    }};
+
+    v.addEventListener('playing', () => {{
+      consecutiveErrors = 0;
+    }});
+
+    v.addEventListener('ended', () => {{
+      if (playlist.length <= 1) {{
+        if (loopAll) {{
+          v.currentTime = 0;
+          tryPlay();
+        }}
+        return;
+      }}
+      const nextIdx = currentIdx + 1;
+      if (nextIdx < playlist.length) {{
+        playIndex(nextIdx);
+      }} else if (loopAll) {{
+        playIndex(0);
+      }}
+    }});
+
+    v.addEventListener('error', () => {{
+      // 재생 불가능한 파일이 섞여 있을 때 무한 루프를 막으며 다음 항목으로 스킵
+      consecutiveErrors += 1;
+      if (playlist.length > 1 && consecutiveErrors < playlist.length) {{
+        const nextIdx = (currentIdx + 1) % playlist.length;
+        if (nextIdx !== 0 || loopAll) {{
+          playIndex(nextIdx);
+        }}
+      }}
+    }});
+
+    playIndex(0);
+  </script>
+</body>
+</html>
+"""
+    html_path.write_text(html_doc, encoding="utf-8")
+    return html_path.resolve().as_uri()
 
 
 # ---------------------------------------------------------------------------

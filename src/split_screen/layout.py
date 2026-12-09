@@ -97,10 +97,25 @@ CROP_UNIT_DPI_PX = "DPI 보정 px"  # 96 DPI 기준 논리 픽셀 -> 대상 창 
 CROP_UNIT_PERCENT = "비율 (%)"  # 원본 창 너비/높이 대비 퍼센트(%)
 CROP_UNITS: tuple[str, ...] = (CROP_UNIT_DPI_PX, CROP_UNIT_PERCENT)
 
-# 슬롯 소스 유형 상수 (외부 창 DWM 미러링 vs 내장 Edge WebView2)
+# 슬롯 소스 유형 상수 (외부 창 DWM 미러링 / 내장 웹 브라우저 / 로컬 동영상)
 SOURCE_TYPE_WINDOW = "외부 창 (DWM)"
 SOURCE_TYPE_WEB = "웹 URL (내장 브라우저)"
-SOURCE_TYPES: tuple[str, ...] = (SOURCE_TYPE_WINDOW, SOURCE_TYPE_WEB)
+SOURCE_TYPE_VIDEO = "로컬 동영상 (MP4)"
+SOURCE_TYPES: tuple[str, ...] = (
+    SOURCE_TYPE_WINDOW,
+    SOURCE_TYPE_WEB,
+    SOURCE_TYPE_VIDEO,
+)
+
+# 로컬 동영상 화면 맞춤(CSS object-fit) 상수
+VIDEO_FIT_CONTAIN = "비율 유지 맞춤 (Contain)"
+VIDEO_FIT_COVER = "비율 유지 채우기 (Cover)"
+VIDEO_FIT_FILL = "강제 늘리기 (Fill)"
+VIDEO_FIT_MODES: dict[str, str] = {
+    VIDEO_FIT_CONTAIN: "contain",
+    VIDEO_FIT_COVER: "cover",
+    VIDEO_FIT_FILL: "fill",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -137,10 +152,15 @@ class SlotConfig:
     crop_bottom: float = 0.0  # 하단 추가 크롭
     crop_left: float = 0.0  # 좌측 추가 크롭
     crop_right: float = 0.0  # 우측 추가 크롭
-    source_type: str = SOURCE_TYPE_WINDOW  # 슬롯 소스 유형 (외부 창 / 웹 URL)
+    source_type: str = SOURCE_TYPE_WINDOW  # 슬롯 소스 유형 (외부 창 / 웹 URL / 로컬 동영상)
     web_url: str = ""  # 웹 URL 소스 선택 시 표시할 주소
     web_zoom: float = 1.0  # 웹 URL 배율 (0.25 ~ 4.0, 기본 1.0 = 100%)
     web_refresh_sec: int = 0  # 웹 자동 새로고침 주기(초, 0이면 사용 안 함)
+    video_path: str = ""  # 단일 로컬 동영상 경로 (하위 호환용)
+    video_paths: tuple[str, ...] = ()  # 로컬 동영상 재생목록 경로 튜플 (MP4/WebM 등)
+    video_loop: bool = True  # 로컬 동영상 전체 반복 재생 여부
+    video_muted: bool = True  # 로컬 동영상 음소거 여부 (자동 재생 보장)
+    video_fit: str = VIDEO_FIT_CONTAIN  # 로컬 동영상 화면 맞춤 모드 (Contain/Cover/Fill)
 
 
 @dataclass(frozen=True)

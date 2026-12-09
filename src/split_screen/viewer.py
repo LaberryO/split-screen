@@ -20,14 +20,16 @@ from .layout import (
     GridLayoutConfig,
     PRESET_COVER,
     Rect,
+    SOURCE_TYPE_VIDEO,
     SOURCE_TYPE_WEB,
     SlotConfig,
+    VIDEO_FIT_MODES,
     compute_cover_source_rect,
     compute_destination_rect,
     compute_grid_slots,
     compute_source_crop_rect,
 )
-from .webview import WebView2Host, normalize_web_url
+from .webview import WebView2Host, build_local_video_player_url, normalize_web_url
 from .windows import (
     get_top_level_hwnd,
     get_window_dpi_scale,
@@ -403,7 +405,7 @@ class SignageViewer:
                 if idx < len(self._slot_bindings)
                 else SlotBinding(name=f"화면 {idx + 1}", hwnd=None, config=SlotConfig())
             )
-            if binding.config.source_type == SOURCE_TYPE_WEB:
+            if binding.config.source_type in (SOURCE_TYPE_WEB, SOURCE_TYPE_VIDEO):
                 self._unregister_slot(idx)
                 self._update_single_web_slot(
                     slot_idx=idx,
@@ -446,9 +448,32 @@ class SignageViewer:
         if self._window is None:
             return
 
-        url = normalize_web_url(binding.config.web_url)
-        zoom = max(0.25, min(4.0, float(binding.config.web_zoom)))
-        refresh_sec = max(0, int(binding.config.web_refresh_sec))
+        if binding.config.source_type == SOURCE_TYPE_VIDEO:
+            raw_paths = (
+                list(binding.config.video_paths)
+                if binding.config.video_paths
+                else ([binding.config.video_path.strip()] if binding.config.video_path.strip() else [])
+            )
+            if not raw_paths:
+                self._destroy_web_slot(slot_idx)
+                return
+            fit_css = VIDEO_FIT_MODES.get(binding.config.video_fit, "contain")
+            url = build_local_video_player_url(
+                video_paths=raw_paths,
+                loop=binding.config.video_loop,
+                muted=binding.config.video_muted,
+                object_fit=fit_css,
+            )
+            if not url:
+                self._destroy_web_slot(slot_idx)
+                warnings.append(f"[{binding.name}] 재생 가능한 동영상 파일을 찾을 수 없습니다")
+                return
+            zoom = 1.0
+            refresh_sec = 0
+        else:
+            url = normalize_web_url(binding.config.web_url)
+            zoom = max(0.25, min(4.0, float(binding.config.web_zoom)))
+            refresh_sec = max(0, int(binding.config.web_refresh_sec))
 
         if not url:
             self._destroy_web_slot(slot_idx)

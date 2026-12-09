@@ -10,8 +10,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 from .display import DisplayInfo, enumerate_displays
@@ -28,9 +29,12 @@ from .layout import (
     PRESET_CUSTOM,
     PRESET_SOURCE,
     SOURCE_TYPES,
+    SOURCE_TYPE_VIDEO,
     SOURCE_TYPE_WEB,
     SOURCE_TYPE_WINDOW,
     SlotConfig,
+    VIDEO_FIT_CONTAIN,
+    VIDEO_FIT_MODES,
     compute_grid_slots,
 )
 from .viewer import SignageViewer, SlotBinding
@@ -86,6 +90,12 @@ class SlotControlTab(ttk.Frame):
         self.web_url_var = tk.StringVar(value="")
         self.web_zoom_pct_var = tk.StringVar(value="100")
         self.web_refresh_sec_var = tk.StringVar(value="0")
+
+        # 로컬 동영상(MP4/WebM) 재생목록 관련 변수
+        self._video_paths: list[str] = []
+        self.video_loop_var = tk.BooleanVar(value=True)
+        self.video_muted_var = tk.BooleanVar(value=True)
+        self.video_fit_var = tk.StringVar(value=VIDEO_FIT_CONTAIN)
 
         self._build_ui()
 
@@ -312,6 +322,116 @@ class SlotControlTab(ttk.Frame):
             foreground="#555555",
         ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
+        # ------------------------------------------------------------------
+        # C. 로컬 동영상 (MP4/WebM 재생목록, 재생바 없음) 전용 패널
+        # ------------------------------------------------------------------
+        self._video_panel = ttk.Frame(self)
+        self._video_panel.grid(row=1, column=0, columnspan=4, sticky="nsew")
+        self._video_panel.columnconfigure(1, weight=1)
+
+        # 재생목록 제어 버튼 행
+        ttk.Label(self._video_panel, text="재생목록:").grid(
+            row=0, column=0, sticky="nw", pady=(2, 6)
+        )
+        video_btn_row = ttk.Frame(self._video_panel)
+        video_btn_row.grid(row=0, column=1, columnspan=3, sticky="ew", pady=(0, 6))
+
+        ttk.Button(
+            video_btn_row,
+            text="파일 추가...",
+            command=self._add_video_files,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            video_btn_row,
+            text="폴더 추가...",
+            command=self._add_video_folder,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            video_btn_row,
+            text="▲",
+            width=3,
+            command=lambda: self._move_video_item(-1),
+        ).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(
+            video_btn_row,
+            text="▼",
+            width=3,
+            command=lambda: self._move_video_item(1),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            video_btn_row,
+            text="삭제",
+            command=self._remove_selected_video,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            video_btn_row,
+            text="비우기",
+            command=self._clear_video_list,
+        ).pack(side=tk.LEFT)
+
+        # 재생목록 리스트박스 + 스크롤바
+        list_frame = ttk.Frame(self._video_panel)
+        list_frame.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(0, 6))
+        list_frame.columnconfigure(0, weight=1)
+
+        self.video_listbox = tk.Listbox(
+            list_frame,
+            height=4,
+            selectmode=tk.SINGLE,
+            exportselection=False,
+        )
+        self.video_listbox.grid(row=0, column=0, sticky="ew")
+        list_scroll = ttk.Scrollbar(
+            list_frame,
+            orient=tk.VERTICAL,
+            command=self.video_listbox.yview,
+        )
+        list_scroll.grid(row=0, column=1, sticky="ns")
+        self.video_listbox.configure(yscrollcommand=list_scroll.set)
+
+        # 화면 맞춤 + 반복/음소거/다시 재생 옵션
+        ttk.Label(self._video_panel, text="재생 옵션:").grid(
+            row=2, column=0, sticky="w", pady=(0, 4)
+        )
+        video_opt_row = ttk.Frame(self._video_panel)
+        video_opt_row.grid(row=2, column=1, columnspan=3, sticky="w", pady=(0, 4))
+
+        video_fit_combo = ttk.Combobox(
+            video_opt_row,
+            textvariable=self.video_fit_var,
+            values=list(VIDEO_FIT_MODES.keys()),
+            state="readonly",
+            width=22,
+        )
+        video_fit_combo.pack(side=tk.LEFT, padx=(0, 10))
+        video_fit_combo.bind("<<ComboboxSelected>>", self._notify_change)
+
+        ttk.Checkbutton(
+            video_opt_row,
+            text="전체 반복 (Loop)",
+            variable=self.video_loop_var,
+            command=self._notify_change,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Checkbutton(
+            video_opt_row,
+            text="음소거 (Mute)",
+            variable=self.video_muted_var,
+            command=self._notify_change,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Button(
+            video_opt_row,
+            text="처음부터 재생",
+            command=self._on_reload_web_clicked,
+        ).pack(side=tk.LEFT)
+
+        ttk.Label(
+            self._video_panel,
+            text="※ 재생바 없이 목록 순서대로 자동 재생됩니다. (MP4 / WebM 지원)",
+            foreground="#555555",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+
         self._update_custom_entry_state()
         self._update_crop_spinbox_range()
         self._update_source_panel_visibility()
@@ -333,12 +453,97 @@ class SlotControlTab(ttk.Frame):
 
     def _update_source_panel_visibility(self) -> None:
         """선택된 소스 유형에 해당하는 설정 패널만 표시합니다."""
-        if self.source_type_var.get() == SOURCE_TYPE_WEB:
-            self._window_panel.grid_remove()
+        src_type = self.source_type_var.get()
+        self._window_panel.grid_remove()
+        self._web_panel.grid_remove()
+        self._video_panel.grid_remove()
+
+        if src_type == SOURCE_TYPE_WEB:
             self._web_panel.grid()
+        elif src_type == SOURCE_TYPE_VIDEO:
+            self._video_panel.grid()
         else:
-            self._web_panel.grid_remove()
             self._window_panel.grid()
+
+    def _refresh_video_listbox(self, select_idx: int | None = None) -> None:
+        """내부 재생목록(_video_paths)을 Listbox에 순번과 파일명으로 갱신합니다."""
+        self.video_listbox.delete(0, tk.END)
+        for idx, path_str in enumerate(self._video_paths, start=1):
+            p = Path(path_str)
+            self.video_listbox.insert(tk.END, f"{idx}. {p.name}  ({p.parent})")
+        if select_idx is not None and 0 <= select_idx < len(self._video_paths):
+            self.video_listbox.selection_set(select_idx)
+            self.video_listbox.see(select_idx)
+
+    def _add_video_files(self) -> None:
+        """하나 이상의 로컬 동영상 파일을 선택하여 재생목록 끝에 추가합니다."""
+        selected = filedialog.askopenfilenames(
+            title="재생목록에 추가할 동영상 파일 선택",
+            filetypes=[
+                ("동영상 파일", "*.mp4;*.webm;*.m4v;*.mov"),
+                ("모든 파일", "*.*"),
+            ],
+        )
+        if not selected:
+            return
+        self._video_paths.extend(str(p) for p in selected)
+        self._refresh_video_listbox(select_idx=len(self._video_paths) - 1)
+        self._notify_change()
+
+    def _add_video_folder(self) -> None:
+        """선택한 폴더 내의 MP4/WebM 동영상 파일을 이름순으로 일괄 추가합니다."""
+        folder = filedialog.askdirectory(title="동영상 파일이 있는 폴더 선택")
+        if not folder:
+            return
+        exts = {".mp4", ".webm", ".m4v", ".mov"}
+        found = sorted(
+            p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in exts
+        )
+        if not found:
+            messagebox.showinfo(
+                "동영상 없음",
+                "선택한 폴더에 지원되는 동영상 파일(.mp4, .webm, .m4v, .mov)이 없습니다.",
+            )
+            return
+        self._video_paths.extend(str(p) for p in found)
+        self._refresh_video_listbox(select_idx=len(self._video_paths) - 1)
+        self._notify_change()
+
+    def _move_video_item(self, delta: int) -> None:
+        """선택한 재생목록 항목의 순서를 위(-1) 또는 아래(+1)로 이동합니다."""
+        sel = self.video_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        new_idx = idx + delta
+        if not (0 <= new_idx < len(self._video_paths)):
+            return
+        self._video_paths[idx], self._video_paths[new_idx] = (
+            self._video_paths[new_idx],
+            self._video_paths[idx],
+        )
+        self._refresh_video_listbox(select_idx=new_idx)
+        self._notify_change()
+
+    def _remove_selected_video(self) -> None:
+        """선택한 항목을 재생목록에서 제거합니다."""
+        sel = self.video_listbox.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self._video_paths):
+            self._video_paths.pop(idx)
+            next_sel = min(idx, len(self._video_paths) - 1) if self._video_paths else None
+            self._refresh_video_listbox(select_idx=next_sel)
+            self._notify_change()
+
+    def _clear_video_list(self) -> None:
+        """재생목록을 모두 비웁니다."""
+        if not self._video_paths:
+            return
+        self._video_paths.clear()
+        self._refresh_video_listbox()
+        self._notify_change()
 
     def _on_open_web_login_clicked(self) -> None:
         if self._on_open_web_login is not None:
@@ -425,6 +630,11 @@ class SlotControlTab(ttk.Frame):
             web_url=normalize_web_url(self.web_url_var.get()),
             web_zoom=zoom_factor,
             web_refresh_sec=refresh_sec,
+            video_path=self._video_paths[0] if self._video_paths else "",
+            video_paths=tuple(self._video_paths),
+            video_loop=bool(self.video_loop_var.get()),
+            video_muted=bool(self.video_muted_var.get()),
+            video_fit=self.video_fit_var.get(),
         )
 
     @staticmethod
@@ -851,14 +1061,21 @@ class SplitScreenControllerApp:
 
         has_any_source = any(
             (b.config.source_type == SOURCE_TYPE_WEB and bool(b.config.web_url.strip()))
-            or (b.config.source_type != SOURCE_TYPE_WEB and b.hwnd is not None)
+            or (
+                b.config.source_type == SOURCE_TYPE_VIDEO
+                and (bool(b.config.video_paths) or bool(b.config.video_path.strip()))
+            )
+            or (
+                b.config.source_type == SOURCE_TYPE_WINDOW
+                and b.hwnd is not None
+            )
             for b in bindings
         )
         if not has_any_source:
             if not silent_if_empty:
                 messagebox.showinfo(
                     "출력 대상 없음",
-                    "최소 1개 이상의 분할 탭에서 외부 프로그램 창을 선택하거나 웹 URL을 입력해 주세요.",
+                    "최소 1개 이상의 분할 탭에서 외부 창, 웹 URL 또는 동영상 파일을 지정해 주세요.",
                 )
             return
 

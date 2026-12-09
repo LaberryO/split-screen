@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from split_screen.layout import (
     CROP_UNIT_DPI_PX,
@@ -24,7 +27,7 @@ from split_screen.layout import (
     compute_split_slots,
 )
 from split_screen.viewer import DWM_THUMBNAIL_PROPERTIES
-from split_screen.webview import normalize_web_url
+from split_screen.webview import build_local_video_player_url, normalize_web_url
 from split_screen.windows import prevent_system_sleep, restore_system_sleep
 
 
@@ -209,6 +212,54 @@ class TestSplitLayout(unittest.TestCase):
         self.assertEqual(normalize_web_url("https://grafana.local"), "https://grafana.local")
         self.assertEqual(normalize_web_url("localhost:3000"), "http://localhost:3000")
         self.assertEqual(normalize_web_url("192.168.0.10:8080"), "http://192.168.0.10:8080")
+
+    def test_build_local_video_player_url(self) -> None:
+        """로컬 MP4 단일 파일 및 다중 재생목록의 HTML 플레이어 생성 결과를 검증합니다."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            mp4_1 = tmp_dir / "01_intro.mp4"
+            mp4_2 = tmp_dir / "02_promo 영상.mp4"
+            mp4_1.write_bytes(b"")
+            mp4_2.write_bytes(b"")
+            fake_profile = tmp_dir / "webview2_profile"
+
+            with patch(
+                "split_screen.webview.get_default_user_data_folder",
+                return_value=fake_profile,
+            ):
+                # 1. 단일 파일: loop 속성 포함, controls 미포함
+                uri_single = build_local_video_player_url(
+                    str(mp4_1),
+                    loop=True,
+                    muted=True,
+                    object_fit="cover",
+                )
+                self.assertTrue(uri_single.startswith("file:///"))
+                # 존재하지 않는 경로는 빈 문자열 반환
+                self.assertEqual(build_local_video_player_url(str(tmp_dir / "none.mp4")), "")
+
+                # 2. 다중 재생목록: 순서대로 playlist 배열에 들어가고 단일 loop 속성은 제외
+                uri_multi = build_local_video_player_url(
+                    [str(mp4_1), str(mp4_2)],
+                    loop=True,
+                    muted=True,
+                    object_fit="contain",
+                )
+                self.assertTrue(uri_multi.startswith("file:///"))
+                self.assertNotEqual(uri_single, uri_multi)
+
+                html_files = sorted((tmp_dir / "video_players").glob("player_*.html"))
+                self.assertEqual(len(html_files), 2)
+                multi_html = next(
+                    f.read_text(encoding="utf-8")
+                    for f in html_files
+                    if f.resolve().as_uri() == uri_multi
+                )
+                self.assertIn("01_intro.mp4", multi_html)
+                self.assertIn("02_promo", multi_html)
+                self.assertIn("addEventListener('ended'", multi_html)
+                self.assertNotIn("controls", multi_html)
+                self.assertNotIn("playsinline loop", multi_html)
 
 
 if __name__ == "__main__":
