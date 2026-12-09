@@ -7,8 +7,9 @@
 사용 예시:
     uv run python scripts/run_build.py                      # 기본 standalone 빌드
     uv run python scripts/run_build.py --mode onefile       # 단일 exe 빌드
-    uv run python scripts/run_build.py --package            # 빌드 후 ./.build/ ZIP 압축까지 수행
-    uv run python scripts/run_build.py --package --current  # 빌드 후 현재 git 태그 버전으로 압축
+    uv run python scripts/run_build.py --package            # 빌드 후 git 최신 태그 버전(--current)으로 ZIP 압축
+    uv run python scripts/run_build.py --package --old      # 빌드 후 ./.build 최신 버전으로 덮어쓰기 압축
+    uv run python scripts/run_build.py --package --new      # 빌드 후 git 최신 태그 다음 버전으로 압축
 """
 
 from __future__ import annotations
@@ -82,12 +83,32 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="빌드 성공 후 scripts/package_build.py를 이어서 실행해 ./.build/에 ZIP 생성",
     )
-    parser.add_argument(
+    # --package 함께 사용 시 버전 결정 방식 (상호 배타, 기본값: --current)
+    ver_group = parser.add_mutually_exclusive_group()
+    ver_group.add_argument(
+        "--old",
+        action="store_const",
+        dest="version_mode",
+        const="old",
+        help="--package와 함께 사용 시 ./.build 기준 가장 최신 버전으로 압축",
+    )
+    ver_group.add_argument(
         "-c",
         "--current",
-        action="store_true",
-        help="--package와 함께 사용 시 git 최신 태그의 현재 버전 그대로 압축",
+        action="store_const",
+        dest="version_mode",
+        const="current",
+        help="--package와 함께 사용 시 git 최신 태그 버전으로 압축 (기본값)",
     )
+    ver_group.add_argument(
+        "-n",
+        "--new",
+        action="store_const",
+        dest="version_mode",
+        const="new",
+        help="--package와 함께 사용 시 git 최신 태그의 다음 patch 버전으로 압축",
+    )
+    parser.set_defaults(version_mode="current")
     return parser.parse_args()
 
 
@@ -124,9 +145,7 @@ def main() -> int:
             print("[안내] --package 자동 압축은 standalone 모드에서만 지원됩니다.")
             return 0
 
-        pkg_cmd = [sys.executable, str(PACKAGE_SCRIPT)]
-        if args.current:
-            pkg_cmd.append("--current")
+        pkg_cmd = [sys.executable, str(PACKAGE_SCRIPT), f"--{args.version_mode}"]
 
         print("[패키징 시작]", " ".join(pkg_cmd))
         pkg_res = subprocess.run(pkg_cmd, cwd=PROJECT_ROOT, check=False)

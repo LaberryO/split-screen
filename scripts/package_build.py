@@ -4,14 +4,16 @@
 - 소스 디렉터리: ./dist/split_screen.dist
 - 출력 디렉터리: ./.build
 - 출력 파일명: {appName}-{version}.zip (ZIP 내부 최상위 폴더: {appName}/)
-- 버전 결정 규칙:
-  1. git 히스토리 기준 최신 태그(latest tag)의 다음 patch 버전 (예: v0.0.2 -> v0.0.3)
-  2. git 태그가 없는 경우 pyproject.toml의 version 사용
-  3. ./.build 에 해당 버전 ZIP이 이미 존재하면, 겹치지 않는 다음 버전으로 자동 증가 후 경고 출력
+- 버전 결정 모드 (상호 배타, 기본값: --current):
+  - --current (기본값): git 최신 태그 버전 그대로 압축 (./.build 최신 버전과 괴리가 있으면 경고 출력)
+  - --old             : ./.build 폴더 내 기존 압축 파일 중 가장 최신 버전 그대로 압축(덮어쓰기)
+  - --new             : git 최신 태그의 다음 patch 버전으로 압축 (중복 시 자동 증가 후 경고 출력)
 
 사용 예시:
-    uv run python scripts/package_build.py              # 최신 태그의 다음 버전 (예: v0.0.3)
-    uv run python scripts/package_build.py --current    # 최신 태그의 현재 버전 그대로 (예: v0.0.2)
+    uv run python scripts/package_build.py            # 기본값(--current): git 최신 태그 버전
+    uv run python scripts/package_build.py --current  # git 최신 태그 버전 그대로
+    uv run python scripts/package_build.py --old      # ./.build 기준 가장 최신 버전 덮어쓰기
+    uv run python scripts/package_build.py --new      # git 최신 태그 기준 다음 patch 버전
     uv run python scripts/package_build.py --name split-screen-custom.zip
 """
 
@@ -34,6 +36,11 @@ PYPROJECT_PATH = PROJECT_ROOT / "pyproject.toml"
 # SemVer 형식 파싱 정규식 (예: v0.0.2, 1.2.3)
 SEMVER_PATTERN = re.compile(r"^(?P<prefix>v?)(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)$")
 
+# 버전 결정 모드 상수
+VERSION_MODE_OLD = "old"
+VERSION_MODE_CURRENT = "current"
+VERSION_MODE_NEW = "new"
+
 
 def read_project_metadata() -> tuple[str, str]:
     """pyproject.toml에서 프로젝트 이름과 버전을 읽어옵니다."""
@@ -47,6 +54,18 @@ def read_project_metadata() -> tuple[str, str]:
     name = str(project.get("name", "split-screen"))
     version = str(project.get("version", "0.0.0"))
     return name, version
+
+
+def parse_semver_tuple(version_str: str) -> tuple[int, int, int] | None:
+    """SemVer 문자열을 비교 가능한 (major, minor, patch) 튜플로 변환합니다."""
+    match = SEMVER_PATTERN.match(version_str.strip())
+    if not match:
+        return None
+    return (
+        int(match.group("major")),
+        int(match.group("minor")),
+        int(match.group("patch")),
+    )
 
 
 def get_latest_git_tag(repo_root: Path = PROJECT_ROOT) -> str | None:
@@ -86,6 +105,32 @@ def get_latest_git_tag(repo_root: Path = PROJECT_ROOT) -> str | None:
     return None
 
 
+def get_latest_build_version(app_name: str, output_dir: Path) -> str | None:
+    """output_dir(./.build)에 존재하는 {appName}-{version}.zip 중 가장 최신 버전을 반환합니다."""
+    if not output_dir.is_dir():
+        return None
+
+    prefix = f"{app_name}-"
+    best_tuple: tuple[int, int, int] | None = None
+    best_version: str | None = None
+
+    for path in output_dir.glob(f"{prefix}*.zip"):
+        if not path.is_file():
+            continue
+        stem = path.stem  # 예: split-screen-v0.0.3
+        if not stem.startswith(prefix):
+            continue
+        ver_str = stem[len(prefix) :]
+        ver_tuple = parse_semver_tuple(ver_str)
+        if ver_tuple is None:
+            continue
+        if best_tuple is None or ver_tuple > best_tuple:
+            best_tuple = ver_tuple
+            best_version = ver_str
+
+    return best_version
+
+
 def bump_patch_version(version_str: str) -> str:
     """SemVer 문자열의 patch 번호를 +1 증가시킵니다 (예: v0.0.2 -> v0.0.3)."""
     match = SEMVER_PATTERN.match(version_str.strip())
@@ -101,49 +146,94 @@ def bump_patch_version(version_str: str) -> str:
     return f"{prefix}{major}.{minor}.{patch}"
 
 
-def resolve_next_archive_path(
+def _format_fallback_version(fallback_version: str) -> str:
+    clean_ver = fallback_version.strip()
+    return clean_ver if clean_ver.startswith("v") else f"v{clean_ver}"
+
+
+def resolve_archive_path(
     app_name: str,
     output_dir: Path,
     fallback_version: str,
-    use_current: bool = False,
+    version_mode: str = VERSION_MODE_CURRENT,
+    latest_git_tag: str | None = None,
 ) -> tuple[Path, list[str]]:
-    """git 최신 태그와 ./.build 기존 파일을 기준으로 ZIP 파일 경로를 결정합니다.
+    """버전 모드(--old / --current / --new)에 따라 ZIP 파일 경로와 경고 목록을 결정합니다.
 
     Args:
         app_name: 프로젝트(앱) 이름.
-        output_dir: ZIP 파일이 저장될 출력 폴더.
+        output_dir: ZIP 파일이 저장될 출력 폴더(./.build).
         fallback_version: git 태그가 없을 때 사용할 기본 버전.
-        use_current: True이면 최신 태그의 현재 버전 그대로 사용, False이면 다음 patch 버전 사용.
+        version_mode: 'old', 'current'(기본값), 'new' 중 하나.
+        latest_git_tag: 테스트 주입용 git 최신 태그 (None이면 git에서 직접 조회).
 
     반환값:
         (archive_path, warnings)
-        - archive_path: 최종 저장할 ZIP 파일 경로 ({appName}-{version}.zip)
-        - warnings: 중복 파일 충돌 시 사용자에게 표시할 경고 메시지 목록
     """
     warnings: list[str] = []
-    latest_tag = get_latest_git_tag()
+    git_tag = latest_git_tag if latest_git_tag is not None else get_latest_git_tag()
+    latest_build_ver = get_latest_build_version(app_name, output_dir)
 
-    if latest_tag:
-        # --current 지정 시 현재 태그 그대로, 기본값은 다음 patch 버전
-        candidate_version = latest_tag if use_current else bump_patch_version(latest_tag)
-    else:
-        # 태그가 없는 초기 저장소는 pyproject.toml 버전 사용
-        clean_ver = fallback_version.strip()
-        candidate_version = clean_ver if clean_ver.startswith("v") else f"v{clean_ver}"
-
-    initial_version = candidate_version
-    candidate_path = output_dir / f"{app_name}-{candidate_version}.zip"
-
-    if candidate_path.exists():
-        existing_name = candidate_path.name
-        if use_current:
-            # --current 명시 시에는 버전을 올리지 않고 경고 후 현재 버전 파일 덮어쓰기
+    # ------------------------------------------------------------------
+    # 1. --old: ./.build 기준 가장 최신 버전 그대로 덮어쓰기
+    # ------------------------------------------------------------------
+    if version_mode == VERSION_MODE_OLD:
+        if latest_build_ver:
+            candidate_version = latest_build_ver
+            candidate_path = output_dir / f"{app_name}-{candidate_version}.zip"
             warnings.append(
-                f"[경고] '{output_dir}'에 이미 '{existing_name}'(현재 버전 {initial_version})이 존재합니다. "
-                f"--current 옵션에 따라 기존 파일을 덮어씁니다."
+                f"[안내] --old 옵션에 따라 '{output_dir}'의 최신 버전 "
+                f"'{candidate_version}'({candidate_path.name})을 덮어씁니다."
             )
+            return candidate_path, warnings
+
+        # ./.build에 기존 압축 파일이 없으면 git 최신 태그(또는 pyproject 버전)로 폴백
+        candidate_version = git_tag if git_tag else _format_fallback_version(fallback_version)
+        candidate_path = output_dir / f"{app_name}-{candidate_version}.zip"
+        warnings.append(
+            f"[경고] '{output_dir}'에 기존 압축 파일이 없어 '{candidate_version}' 버전으로 생성합니다."
+        )
+        return candidate_path, warnings
+
+    # ------------------------------------------------------------------
+    # 2. --current (기본값): git tag 기준 가장 최신 버전 그대로
+    # ------------------------------------------------------------------
+    if version_mode == VERSION_MODE_CURRENT:
+        candidate_version = git_tag if git_tag else _format_fallback_version(fallback_version)
+        candidate_path = output_dir / f"{app_name}-{candidate_version}.zip"
+
+        # ./.build 최신 버전과 git 최신 태그 버전 사이에 괴리가 있으면 경고 출력
+        if latest_build_ver:
+            git_tuple = parse_semver_tuple(candidate_version)
+            build_tuple = parse_semver_tuple(latest_build_ver)
+            if git_tuple != build_tuple:
+                warnings.append(
+                    f"[경고] 버전 괴리 감지: git 최신 태그({candidate_version})와 "
+                    f"'{output_dir}' 최신 빌드({latest_build_ver})가 서로 다릅니다."
+                )
+
+        if candidate_path.exists():
+            warnings.append(
+                f"[경고] '{output_dir}'에 이미 '{candidate_path.name}'(버전 {candidate_version})이 존재합니다. "
+                f"--current 기준에 따라 기존 파일을 덮어씁니다."
+            )
+
+        return candidate_path, warnings
+
+    # ------------------------------------------------------------------
+    # 3. --new: git tag 기준 다음 patch 버전 (중복 시 자동 증가 + 경고)
+    # ------------------------------------------------------------------
+    if version_mode == VERSION_MODE_NEW:
+        if git_tag:
+            candidate_version = bump_patch_version(git_tag)
         else:
-            # 기본 모드: ./.build 에 동일 버전이 있으면 겹치지 않을 때까지 다음 버전으로 증가
+            candidate_version = _format_fallback_version(fallback_version)
+
+        initial_version = candidate_version
+        candidate_path = output_dir / f"{app_name}-{candidate_version}.zip"
+
+        if candidate_path.exists():
+            existing_name = candidate_path.name
             while candidate_path.exists():
                 candidate_version = bump_patch_version(candidate_version)
                 candidate_path = output_dir / f"{app_name}-{candidate_version}.zip"
@@ -153,14 +243,16 @@ def resolve_next_archive_path(
                 f"다음 버전 '{candidate_version}'({candidate_path.name})으로 압축을 진행합니다."
             )
 
-    return candidate_path, warnings
+        return candidate_path, warnings
+
+    raise ValueError(f"알 수 없는 version_mode입니다: {version_mode}")
 
 
 def compress_build(
     source_dir: Path,
     output_dir: Path,
     archive_name: str | None = None,
-    use_current: bool = False,
+    version_mode: str = VERSION_MODE_CURRENT,
     compress_level: int = 9,
 ) -> tuple[Path, list[str]]:
     """빌드 디렉터리를 ZIP 파일로 압축하여 output_dir에 저장합니다.
@@ -182,11 +274,11 @@ def compress_build(
         filename = archive_name if archive_name.endswith(".zip") else f"{archive_name}.zip"
         archive_path = output_dir / filename
     else:
-        archive_path, warnings = resolve_next_archive_path(
+        archive_path, warnings = resolve_archive_path(
             app_name=project_name,
             output_dir=output_dir,
             fallback_version=fallback_version,
-            use_current=use_current,
+            version_mode=version_mode,
         )
 
     root_folder_in_zip = Path(project_name)
@@ -226,17 +318,39 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_OUTPUT_DIR,
         help=f"압축 파일이 저장될 폴더 경로 (기본값: {DEFAULT_OUTPUT_DIR})",
     )
-    parser.add_argument(
+
+    # 버전 결정 방식 (상호 배타, 기본값: --current)
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--old",
+        action="store_const",
+        dest="version_mode",
+        const=VERSION_MODE_OLD,
+        help="./.build 폴더 내 기존 압축 파일 중 가장 최신 버전으로 덮어쓰기",
+    )
+    mode_group.add_argument(
         "-c",
         "--current",
-        action="store_true",
-        help="git 최신 태그의 다음 버전 대신 현재 태그 버전 그대로 압축 (예: v0.0.2)",
+        action="store_const",
+        dest="version_mode",
+        const=VERSION_MODE_CURRENT,
+        help="git 최신 태그 버전 그대로 압축 (기본값, ./.build와 버전 괴리 시 경고 출력)",
     )
+    mode_group.add_argument(
+        "-n",
+        "--new",
+        action="store_const",
+        dest="version_mode",
+        const=VERSION_MODE_NEW,
+        help="git 최신 태그의 다음 patch 버전으로 압축 (중복 시 자동 증가)",
+    )
+    parser.set_defaults(version_mode=VERSION_MODE_CURRENT)
+
     parser.add_argument(
         "--name",
         type=str,
         default=None,
-        help="출력 ZIP 파일명 직접 지정 (미지정 시 git 최신 태그 기반 버전 자동 결정)",
+        help="출력 ZIP 파일명 직접 지정 (미지정 시 버전 모드에 따라 자동 결정)",
     )
     return parser.parse_args()
 
@@ -248,7 +362,7 @@ def main() -> int:
             source_dir=args.source,
             output_dir=args.output_dir,
             archive_name=args.name,
-            use_current=args.current,
+            version_mode=args.version_mode,
         )
     except Exception as exc:
         print(f"[오류] {exc}", file=sys.stderr)
